@@ -447,11 +447,11 @@ class Weixin4Driver:
         if w < 480 or h < 360:
             return None
 
-        # 右侧消息区域（相对窗口左上角坐标）
+        # 右侧消息区域（相对窗口左上角坐标，精准贴合输入框上沿）
         rx1 = min(315, int(w * 0.34))
-        ry1 = 62
-        rx2 = w - 18
-        ry2 = h - 185
+        ry1 = 58
+        rx2 = w - 16
+        ry2 = h - min(138, int(h * 0.27))
         if rx2 <= rx1 + 120 or ry2 <= ry1 + 80:
             return None
 
