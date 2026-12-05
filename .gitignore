@@ -8,6 +8,13 @@ env/
 
 # Local config (may contain personal wxid / local paths)
 config.json
+config.json.tmp
+
+# Runtime logs & packaging output
+logs/
+build/
+dist/
+*.spec
 
 # Logs & IDE
 *.log

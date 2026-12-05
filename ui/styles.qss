@@ -1,0 +1,303 @@
+/* Agy WeChat Bridge — 现代暗色 / 浅色主题
+   {{TOKEN}} 占位符由 ui/__init__.py 的 PALETTES 在运行时替换 */
+
+* {
+    font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    font-size: 13px;
+}
+
+QMainWindow, QDialog, QWidget#Central {
+    background: {{BG}};
+    color: {{TEXT}};
+}
+
+QWidget {
+    color: {{TEXT}};
+}
+
+QToolTip {
+    background: {{SURFACE}};
+    color: {{TEXT}};
+    border: 1px solid {{BORDER}};
+    padding: 4px 8px;
+}
+
+/* ---------- 头部 ---------- */
+QFrame#Header {
+    background: {{SURFACE}};
+    border: 1px solid {{BORDER}};
+    border-radius: 12px;
+}
+
+QLabel#AppTitle {
+    font-size: 18px;
+    font-weight: 700;
+}
+
+QLabel#Subtitle, QLabel#Muted, QLabel#FieldLabel {
+    color: {{MUTED}};
+}
+
+QLabel#Pill {
+    padding: 4px 12px;
+    border-radius: 11px;
+    background: {{SURFACE_ALT}};
+    color: {{MUTED}};
+    font-weight: 600;
+    font-size: 12px;
+}
+QLabel#Pill[level="ok"]    { background: {{OK_BG}};   color: {{OK}}; }
+QLabel#Pill[level="warn"]  { background: {{WARN_BG}}; color: {{WARN}}; }
+QLabel#Pill[level="error"] { background: {{ERR_BG}};  color: {{ERR}}; }
+QLabel#Pill[level="busy"]  { background: {{BUSY_BG}}; color: {{BUSY}}; }
+
+/* ---------- 卡片 ---------- */
+QFrame#Card {
+    background: {{SURFACE}};
+    border: 1px solid {{BORDER}};
+    border-radius: 12px;
+}
+
+QLabel#CardTitle {
+    font-size: 14px;
+    font-weight: 600;
+}
+
+QLabel#TaskTitle {
+    font-size: 16px;
+    font-weight: 600;
+}
+
+QLabel#ValueText {
+    font-weight: 600;
+}
+
+QLabel#ErrorText {
+    color: {{ERR}};
+}
+
+QLabel#OkText {
+    color: {{OK}};
+}
+
+QLabel#TaskOptions {
+    background: {{SURFACE_ALT}};
+    border-radius: 8px;
+    padding: 8px 10px;
+}
+
+/* ---------- 按钮 ---------- */
+QPushButton {
+    background: {{SURFACE_ALT}};
+    border: 1px solid {{BORDER}};
+    border-radius: 8px;
+    padding: 6px 14px;
+}
+QPushButton:hover {
+    border-color: {{PRIMARY}};
+}
+QPushButton:pressed {
+    background: {{BORDER}};
+}
+QPushButton:disabled {
+    color: {{MUTED}};
+    background: {{SURFACE_ALT}};
+    border-color: {{BORDER}};
+}
+
+QPushButton#Primary {
+    background: {{PRIMARY}};
+    color: {{PRIMARY_TEXT}};
+    border: none;
+    font-size: 14px;
+    font-weight: 600;
+    padding: 10px 16px;
+}
+QPushButton#Primary:hover {
+    background: {{PRIMARY_HOVER}};
+}
+QPushButton#Primary:disabled {
+    background: {{SURFACE_ALT}};
+    color: {{MUTED}};
+}
+
+QPushButton#Danger {
+    background: {{DANGER}};
+    color: #ffffff;
+    border: none;
+    font-size: 14px;
+    font-weight: 600;
+    padding: 10px 16px;
+}
+QPushButton#Danger:hover {
+    background: {{DANGER_HOVER}};
+}
+
+QPushButton#Ghost {
+    background: transparent;
+    border: 1px solid transparent;
+    color: {{MUTED}};
+    padding: 4px 10px;
+}
+QPushButton#Ghost:hover {
+    background: {{SURFACE_ALT}};
+    color: {{TEXT}};
+}
+
+/* ---------- 输入 ---------- */
+QLineEdit, QComboBox, QSpinBox {
+    background: {{INPUT_BG}};
+    border: 1px solid {{BORDER}};
+    border-radius: 8px;
+    padding: 6px 10px;
+    selection-background-color: {{PRIMARY}};
+    selection-color: #ffffff;
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
+    border-color: {{PRIMARY}};
+}
+QComboBox::drop-down {
+    border: none;
+    width: 24px;
+}
+QComboBox QAbstractItemView {
+    background: {{SURFACE}};
+    border: 1px solid {{BORDER}};
+    selection-background-color: {{SELECTION}};
+    selection-color: {{TEXT}};
+    outline: 0;
+    padding: 4px;
+}
+
+QCheckBox {
+    spacing: 8px;
+    color: {{TEXT}};
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid {{BORDER}};
+    background: {{INPUT_BG}};
+}
+QCheckBox::indicator:hover {
+    border-color: {{PRIMARY}};
+}
+QCheckBox::indicator:checked {
+    background: {{PRIMARY}};
+    border-color: {{PRIMARY}};
+}
+
+/* ---------- 列表 / 日志 ---------- */
+QListWidget {
+    background: {{INPUT_BG}};
+    border: 1px solid {{BORDER}};
+    border-radius: 8px;
+    padding: 4px;
+    outline: 0;
+}
+QListWidget::item {
+    padding: 7px 8px;
+    border-radius: 6px;
+    margin: 1px 0;
+}
+QListWidget::item:hover {
+    background: {{SURFACE_ALT}};
+}
+QListWidget::item:selected {
+    background: {{SELECTION}};
+    color: {{TEXT}};
+}
+
+QPlainTextEdit {
+    background: {{LOG_BG}};
+    border: 1px solid {{BORDER}};
+    border-radius: 8px;
+    padding: 6px;
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 12px;
+}
+
+QTabWidget::pane {
+    border: none;
+    top: -1px;
+}
+QTabBar::tab {
+    background: transparent;
+    color: {{MUTED}};
+    padding: 8px 14px;
+    border: none;
+    border-bottom: 2px solid transparent;
+}
+QTabBar::tab:selected {
+    color: {{TEXT}};
+    border-bottom: 2px solid {{PRIMARY}};
+}
+QTabBar::tab:hover {
+    color: {{TEXT}};
+}
+
+/* ---------- 其他 ---------- */
+QStatusBar {
+    background: {{SURFACE}};
+    color: {{MUTED}};
+    border-top: 1px solid {{BORDER}};
+}
+QStatusBar::item {
+    border: none;
+}
+
+QSplitter::handle {
+    background: transparent;
+}
+
+QScrollBar:vertical {
+    background: transparent;
+    width: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical {
+    background: {{SCROLL}};
+    border-radius: 4px;
+    min-height: 24px;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:horizontal {
+    background: {{SCROLL}};
+    border-radius: 4px;
+    min-width: 24px;
+}
+QScrollBar::add-line, QScrollBar::sub-line {
+    width: 0;
+    height: 0;
+}
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: none;
+}
+
+QMenu {
+    background: {{SURFACE}};
+    color: {{TEXT}};
+    border: 1px solid {{BORDER}};
+    border-radius: 8px;
+    padding: 4px;
+}
+QMenu::item {
+    padding: 6px 24px 6px 22px;
+    border-radius: 6px;
+}
+QMenu::item:selected {
+    background: {{SELECTION}};
+}
+QMenu::item:disabled {
+    color: {{MUTED}};
+}
+QMenu::separator {
+    height: 1px;
+    background: {{BORDER}};
+    margin: 4px 8px;
+}

@@ -3,12 +3,57 @@
     "host": "127.0.0.1",
     "port": 8080,
     "target_wxid": "filehelper",
+    "auto_connect": false,
     "allow_self_messages": true,
+    "allowed_senders": [],
     "require_prefix_when_idle": true,
     "idle_prefixes": ["#agy", "agy:", "/run", "/cmd"],
     "send_rate_limit_seconds": 1.5,
     "max_message_length": 1500,
     "mock_mode": false
+  },
+  "active_profile": "default",
+  "profiles": [
+    {
+      "id": "default",
+      "name": "本机微信（默认）",
+      "wcf_host": "",
+      "wcf_port": 10086,
+      "target_wxid": "filehelper",
+      "target_name": "文件传输助手",
+      "mock_mode": false,
+      "block_until_login": true,
+      "note": "WeChatFerry 自动注入本机当前登录的 PC 微信"
+    },
+    {
+      "id": "second",
+      "name": "第二个微信（多开 / 远程 RPC）",
+      "wcf_host": "127.0.0.1",
+      "wcf_port": 10088,
+      "target_wxid": "filehelper",
+      "target_name": "文件传输助手",
+      "mock_mode": false,
+      "block_until_login": true,
+      "note": "需另行以 wcferry 服务端模式在 10088 端口启动第二个微信实例"
+    },
+    {
+      "id": "mock",
+      "name": "Mock 联调（无需微信）",
+      "wcf_host": "",
+      "wcf_port": 10086,
+      "target_wxid": "filehelper",
+      "target_name": "文件传输助手",
+      "mock_mode": true,
+      "block_until_login": false,
+      "note": "不连接微信，所有发送仅打印到日志"
+    }
+  ],
+  "recent_sessions": [],
+  "app": {
+    "theme": "dark",
+    "minimize_to_tray": true,
+    "start_minimized": false,
+    "tray_notice_shown": false
   },
   "connector": {
     "host": "127.0.0.1",

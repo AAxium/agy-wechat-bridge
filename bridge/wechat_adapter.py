@@ -1,4 +1,11 @@
-"""WeChatFerry 封装模块：负责 PC 微信消息监听与限流队列发送。"""
+"""WeChatFerry 封装模块。
+
+- 运行时 connect / disconnect（支持本机注入或远程 RPC host:port，以及 Mock 模式）
+- 获取联系人列表（用于会话切换）
+- 动态切换监听 / 发送目标 target_wxid
+- 限流分片发送队列 + 回环消息过滤
+- 事件监听器（供接入管理与桌面 UI 订阅）
+"""
 
 from __future__ import annotations
 
@@ -8,15 +15,35 @@ import queue
 import threading
 import time
 from collections import deque
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger("agy.bridge.wechat")
 
 BOT_PREFIX = "🤖 [Agy]"
 
+MODE_OFFLINE = "offline"
+MODE_WECHAT = "wechat"
+MODE_MOCK = "mock"
+
+MOCK_SELF_WXID = "wxid_mock_self"
+
+MOCK_CONTACTS: list[dict[str, str]] = [
+    {"wxid": "filehelper", "name": "文件传输助手", "remark": "", "code": ""},
+    {"wxid": "wxid_mock_alice", "name": "Alice (Mock)", "remark": "测试好友 A", "code": "alice"},
+    {"wxid": "wxid_mock_bob", "name": "Bob (Mock)", "remark": "", "code": "bob"},
+    {"wxid": "10001@chatroom", "name": "Agy 测试群 (Mock)", "remark": "", "code": ""},
+    {"wxid": "gh_mock_official", "name": "某公众号 (Mock)", "remark": "", "code": ""},
+]
+
+EventListener = Callable[[str, dict[str, Any]], None]
+
+
+def env_force_mock() -> bool:
+    return os.getenv("WECHAT_MOCK_MODE", "").strip().lower() in {"1", "true", "yes"}
+
 
 class WeChatAdapter:
-    """对 wcferry 的线程安全封装，内置限流发送队列与回环防重机制。"""
+    """对 wcferry 的线程安全封装。"""
 
     def __init__(
         self,
@@ -25,112 +52,294 @@ class WeChatAdapter:
         send_rate_limit_seconds: float = 1.5,
         max_message_length: int = 1500,
         mock_mode: bool = False,
+        allowed_senders: Optional[list[str]] = None,
         on_message: Optional[Callable[[str, str], None]] = None,
     ) -> None:
-        self.target_wxid = target_wxid
         self.allow_self_messages = allow_self_messages
+        self.allowed_senders = {s.strip() for s in (allowed_senders or []) if s and s.strip()}
         self.send_rate_limit_seconds = max(0.2, float(send_rate_limit_seconds))
         self.max_message_length = max(200, int(max_message_length))
-        self.mock_mode = mock_mode or os.getenv("WECHAT_MOCK_MODE", "").lower() in {
-            "1",
-            "true",
-            "yes",
-        }
+        self._default_mock = bool(mock_mode)
         self._on_message = on_message
 
-        self._wcf = None
+        self._target_lock = threading.Lock()
+        self._target_wxid = (target_wxid or "filehelper").strip() or "filehelper"
+
+        # 连接相关
+        self._conn_lock = threading.RLock()
+        self._rpc_lock = threading.Lock()
+        self._wcf: Any = None
+        self._mode: str = MODE_OFFLINE
         self._self_wxid: Optional[str] = None
-        self._connected: bool = False
+        self._self_info: dict[str, Any] = {}
+        self._connected_at: Optional[float] = None
+        self._listen_stop = threading.Event()
+        self._listener_thread: Optional[threading.Thread] = None
+
+        # 发送队列
         self._stop_event = threading.Event()
         self._send_queue: queue.Queue[tuple[str, str]] = queue.Queue()
-
-        # 记录近期由本程序发出的文本，防止文件传输助手自发自收造成回环
-        self._sent_lock = threading.Lock()
-        self._recent_sent: deque[tuple[str, float]] = deque(maxlen=100)
+        self._sender_thread: Optional[threading.Thread] = None
         self._last_send_ts: float = 0.0
 
-        self._sender_thread: Optional[threading.Thread] = None
-        self._listener_thread: Optional[threading.Thread] = None
+        # 回环过滤
+        self._sent_lock = threading.Lock()
+        self._recent_sent: deque[tuple[str, float]] = deque(maxlen=100)
+
+        # 事件监听
+        self._listeners_lock = threading.Lock()
+        self._listeners: list[EventListener] = []
+
+    # ------------------------------------------------------------------
+    # 属性
+    # ------------------------------------------------------------------
+    @property
+    def target_wxid(self) -> str:
+        with self._target_lock:
+            return self._target_wxid
+
+    @property
+    def mode(self) -> str:
+        return self._mode
 
     @property
     def is_connected(self) -> bool:
-        return self._connected
+        """是否已真实连接 PC 微信（Mock 模式不算）。"""
+        return self._mode == MODE_WECHAT
+
+    @property
+    def mock_mode(self) -> bool:
+        return self._mode == MODE_MOCK
+
+    @property
+    def is_ready(self) -> bool:
+        return self._mode in (MODE_WECHAT, MODE_MOCK)
 
     @property
     def self_wxid(self) -> Optional[str]:
         return self._self_wxid
 
+    @property
+    def self_info(self) -> dict[str, Any]:
+        return dict(self._self_info)
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "mode": self._mode,
+            "connected": self.is_connected,
+            "mock_mode": self.mock_mode,
+            "self_wxid": self._self_wxid,
+            "self_name": self._self_info.get("name", ""),
+            "target_wxid": self.target_wxid,
+            "connected_at": self._connected_at,
+        }
+
+    # ------------------------------------------------------------------
+    # 事件 / 回调
+    # ------------------------------------------------------------------
     def set_message_handler(self, handler: Callable[[str, str], None]) -> None:
         self._on_message = handler
 
-    def start(self) -> None:
-        """启动发送队列线程；非 Mock 模式下连接 WeChatFerry 并启动监听线程。"""
+    def add_event_listener(self, listener: EventListener) -> None:
+        with self._listeners_lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
+
+    def remove_event_listener(self, listener: EventListener) -> None:
+        with self._listeners_lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+    def _emit(self, event: str, data: dict[str, Any]) -> None:
+        with self._listeners_lock:
+            listeners = list(self._listeners)
+        for listener in listeners:
+            try:
+                listener(event, data)
+            except Exception:
+                logger.exception("WeChatAdapter 事件监听器执行失败 (event=%s)", event)
+
+    def set_target_wxid(self, wxid: str) -> None:
+        value = (wxid or "").strip()
+        if not value:
+            raise ValueError("target_wxid 不能为空")
+        with self._target_lock:
+            changed = value != self._target_wxid
+            self._target_wxid = value
+        if changed:
+            logger.info("监听 / 推送目标会话已切换为: %s", value)
+            self._emit("target_changed", {"target_wxid": value})
+
+    # ------------------------------------------------------------------
+    # 生命周期
+    # ------------------------------------------------------------------
+    def start(self, auto_connect: bool = False) -> None:
+        """启动发送队列线程；auto_connect=True 时立即按默认参数连接。"""
         self._stop_event.clear()
-
-        self._sender_thread = threading.Thread(
-            target=self._sender_loop,
-            name="wechat-sender",
-            daemon=True,
-        )
-        self._sender_thread.start()
-
-        if self.mock_mode:
-            self._connected = False
-            logger.warning(
-                "WeChatAdapter 运行在 MOCK 模式（不连接 PC 微信，仅打印发送日志）。"
+        if self._sender_thread is None or not self._sender_thread.is_alive():
+            self._sender_thread = threading.Thread(
+                target=self._sender_loop, name="wechat-sender", daemon=True
             )
-            return
+            self._sender_thread.start()
+        if auto_connect:
+            self.connect()
 
+    def stop(self) -> None:
+        """停止发送线程并断开微信连接（可重复调用）。"""
+        self._stop_event.set()
+        self.disconnect()
+        logger.info("WeChatAdapter 已停止。")
+
+    def connect(
+        self,
+        wcf_host: Optional[str] = None,
+        wcf_port: int = 10086,
+        mock_mode: Optional[bool] = None,
+        block_until_login: bool = True,
+    ) -> tuple[bool, str]:
+        """连接 PC 微信。返回 (是否成功, 说明文本)。已连接时会先断开再重连。"""
+        use_mock = env_force_mock() or self._default_mock or bool(mock_mode)
+        ok = False
+        message = ""
+
+        with self._conn_lock:
+            self._disconnect_locked()
+
+            if use_mock:
+                self._mode = MODE_MOCK
+                self._self_wxid = MOCK_SELF_WXID
+                self._self_info = {"wxid": MOCK_SELF_WXID, "name": "Mock 用户"}
+                self._connected_at = time.time()
+                ok, message = True, "已进入 Mock 模式（未连接 PC 微信，消息仅打印到日志）"
+            else:
+                ok, message = self._connect_wcf_locked(wcf_host, wcf_port, block_until_login)
+
+        logger.info(message) if ok else logger.error(message)
+        self._emit("state", self.describe())
+        return ok, message
+
+    def _connect_wcf_locked(
+        self,
+        wcf_host: Optional[str],
+        wcf_port: int,
+        block_until_login: bool,
+    ) -> tuple[bool, str]:
         try:
             from wcferry import Wcf  # type: ignore
         except ImportError as exc:
-            logger.error(
-                "未安装 wcferry，请执行 pip install wcferry 或设置 WECHAT_MOCK_MODE=1 进行联调: %s",
-                exc,
-            )
-            self.mock_mode = True
-            return
+            return False, f"未安装 wcferry（pip install wcferry），或改用 Mock 账号联调: {exc}"
 
+        kwargs: dict[str, Any] = {
+            "port": int(wcf_port or 10086),
+            "debug": False,
+            "block": bool(block_until_login),
+        }
+        if wcf_host:
+            kwargs["host"] = wcf_host
+
+        endpoint = f"{wcf_host}:{kwargs['port']}" if wcf_host else f"本机注入 :{kwargs['port']}"
+        logger.info("正在连接 PC 微信 (%s)...", endpoint)
+
+        wcf = None
         try:
-            self._wcf = Wcf(debug=False)
-            self._self_wxid = self._wcf.get_self_wxid()
-            self._wcf.enable_receiving_msg()
-            self._connected = True
-            logger.info(
-                "WeChatFerry 已连接，当前微信 wxid=%s，监听目标=%s",
-                self._self_wxid,
-                self.target_wxid,
-            )
+            wcf = Wcf(**kwargs)
+            if not wcf.is_login():
+                raise RuntimeError("PC 微信尚未登录，请先在电脑端扫码登录后重试")
+            self_wxid = wcf.get_self_wxid()
+            try:
+                info = dict(wcf.get_user_info() or {})
+            except Exception:
+                info = {}
+            info.setdefault("wxid", self_wxid)
+            wcf.enable_receiving_msg()
         except Exception as exc:
-            logger.exception("连接 PC 微信失败，将降级为未连接状态: %s", exc)
-            self._connected = False
-            return
+            if wcf is not None:
+                try:
+                    wcf.cleanup()
+                except Exception:
+                    pass
+            self._mode = MODE_OFFLINE
+            return False, f"连接 PC 微信失败 ({endpoint}): {exc}"
 
+        self._wcf = wcf
+        self._self_wxid = self_wxid
+        self._self_info = info
+        self._mode = MODE_WECHAT
+        self._connected_at = time.time()
+
+        self._listen_stop = threading.Event()
         self._listener_thread = threading.Thread(
             target=self._listener_loop,
+            args=(wcf, self._listen_stop),
             name="wechat-listener",
             daemon=True,
         )
         self._listener_thread.start()
+        name = info.get("name") or self_wxid
+        return True, f"已连接 PC 微信: {name} ({self_wxid}) via {endpoint}"
 
-    def stop(self) -> None:
-        """优雅关闭监听、发送线程及 WeChatFerry 连接。"""
-        self._stop_event.set()
-        if self._wcf is not None:
+    def disconnect(self) -> None:
+        with self._conn_lock:
+            was_ready = self._mode != MODE_OFFLINE
+            self._disconnect_locked()
+        if was_ready:
+            logger.info("已断开 PC 微信连接。")
+            self._emit("state", self.describe())
+
+    def _disconnect_locked(self) -> None:
+        self._listen_stop.set()
+        wcf, self._wcf = self._wcf, None
+        if wcf is not None:
             try:
-                self._wcf.disable_recv_msg()
+                wcf.disable_recv_msg()
             except Exception:
                 pass
             try:
-                self._wcf.cleanup()
+                wcf.cleanup()
             except Exception:
                 pass
-            self._wcf = None
-        self._connected = False
-        logger.info("WeChatAdapter 已停止。")
+        thread = self._listener_thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
+        self._listener_thread = None
+        self._mode = MODE_OFFLINE
+        self._self_wxid = None
+        self._self_info = {}
+        self._connected_at = None
 
+    # ------------------------------------------------------------------
+    # 联系人
+    # ------------------------------------------------------------------
+    def get_contacts(self) -> list[dict[str, str]]:
+        """返回联系人列表 [{wxid, name, remark, code}]。未连接时返回空列表。"""
+        mode = self._mode
+        if mode == MODE_MOCK:
+            return [dict(c) for c in MOCK_CONTACTS]
+        wcf = self._wcf
+        if mode != MODE_WECHAT or wcf is None:
+            return []
+        with self._rpc_lock:
+            raw = wcf.get_contacts() or []
+        result: list[dict[str, str]] = []
+        for c in raw:
+            wxid = str(c.get("wxid") or "").strip()
+            if not wxid:
+                continue
+            result.append(
+                {
+                    "wxid": wxid,
+                    "name": str(c.get("name") or ""),
+                    "remark": str(c.get("remark") or ""),
+                    "code": str(c.get("code") or ""),
+                }
+            )
+        return result
+
+    # ------------------------------------------------------------------
+    # 发送
+    # ------------------------------------------------------------------
     def enqueue_text(self, text: str, receiver: Optional[str] = None) -> int:
-        """将文本按长度分片并加入限流发送队列，返回入队分片数。"""
+        """将文本分片后加入限流发送队列，返回入队分片数。"""
         target = receiver or self.target_wxid
         chunks = self._split_message(text, self.max_message_length)
         for chunk in chunks:
@@ -148,26 +357,21 @@ class WeChatAdapter:
         chunks: list[str] = []
         current_lines: list[str] = []
         current_len = 0
-
         for line in content.splitlines():
             if len(line) > max_len:
                 if current_lines:
                     chunks.append("\n".join(current_lines))
-                    current_lines = []
-                    current_len = 0
+                    current_lines, current_len = [], 0
                 for i in range(0, len(line), max_len):
                     chunks.append(line[i : i + max_len])
                 continue
-
             added = len(line) + (1 if current_lines else 0)
             if current_len + added > max_len:
                 chunks.append("\n".join(current_lines))
-                current_lines = [line]
-                current_len = len(line)
+                current_lines, current_len = [line], len(line)
             else:
                 current_lines.append(line)
                 current_len += added
-
         if current_lines:
             chunks.append("\n".join(current_lines))
         return chunks
@@ -182,10 +386,7 @@ class WeChatAdapter:
             return True
         now = time.time()
         with self._sent_lock:
-            for sent_text, ts in self._recent_sent:
-                if now - ts <= 60.0 and sent_text == stripped:
-                    return True
-        return False
+            return any(now - ts <= 60.0 and txt == stripped for txt, ts in self._recent_sent)
 
     def _sender_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -193,93 +394,100 @@ class WeChatAdapter:
                 receiver, content = self._send_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
-
             try:
                 elapsed = time.time() - self._last_send_ts
                 if elapsed < self.send_rate_limit_seconds:
-                    wait_sec = self.send_rate_limit_seconds - elapsed
-                    if self._stop_event.wait(wait_sec):
+                    if self._stop_event.wait(self.send_rate_limit_seconds - elapsed):
                         break
 
                 self._record_sent(content)
-                if self.mock_mode or not self._connected or self._wcf is None:
-                    logger.info("[MOCK SEND -> %s]\n%s", receiver, content)
-                else:
-                    ret = self._wcf.send_text(content, receiver)
+                wcf = self._wcf
+                delivered = False
+                if self._mode == MODE_WECHAT and wcf is not None:
+                    with self._rpc_lock:
+                        ret = wcf.send_text(content, receiver)
                     if ret != 0:
-                        logger.warning(
-                            "微信发送返回非零状态码 ret=%s，1 秒后重试一次", ret
-                        )
+                        logger.warning("微信发送返回 ret=%s，1 秒后重试一次", ret)
                         time.sleep(1.0)
-                        self._wcf.send_text(content, receiver)
-                    else:
-                        logger.info(
-                            "已发送微信消息至 %s (%d 字符)", receiver, len(content)
-                        )
+                        with self._rpc_lock:
+                            ret = wcf.send_text(content, receiver)
+                    delivered = ret == 0
+                    logger.info("已发送微信消息至 %s (%d 字符, ret=%s)", receiver, len(content), ret)
+                else:
+                    tag = "MOCK SEND" if self._mode == MODE_MOCK else "OFFLINE (未连接微信)"
+                    logger.info("[%s -> %s]\n%s", tag, receiver, content)
                 self._last_send_ts = time.time()
+                self._emit(
+                    "message_sent",
+                    {
+                        "receiver": receiver,
+                        "content": content,
+                        "delivered": delivered,
+                        "mode": self._mode,
+                        "timestamp": self._last_send_ts,
+                    },
+                )
             except Exception as exc:
                 logger.exception("发送微信消息异常: %s", exc)
             finally:
                 self._send_queue.task_done()
 
-    def _is_target_message(self, msg) -> bool:
-        """判断消息是否来自监听目标（默认文件传输助手）。"""
-        # 仅处理文本消息 (type == 1)
-        if getattr(msg, "type", None) != 1:
+    # ------------------------------------------------------------------
+    # 监听
+    # ------------------------------------------------------------------
+    def _is_target_message(self, msg: Any) -> bool:
+        if getattr(msg, "type", None) != 1:  # 仅文本
             return False
 
+        target = self.target_wxid
         sender = getattr(msg, "sender", "") or ""
         roomid = getattr(msg, "roomid", "") or ""
-
-        if self.target_wxid == "filehelper":
-            if sender != "filehelper" and roomid != "filehelper":
-                return False
-        else:
-            if sender != self.target_wxid and roomid != self.target_wxid:
-                return False
+        if sender != target and roomid != target:
+            return False
 
         is_self = False
         if hasattr(msg, "from_self") and callable(msg.from_self):
-            is_self = bool(msg.from_self())
+            try:
+                is_self = bool(msg.from_self())
+            except Exception:
+                is_self = False
         if is_self and not self.allow_self_messages:
             return False
 
+        # 群聊目标：默认仅接受自己发出的或白名单成员的消息，防止群成员误触发
+        if target.endswith("@chatroom") and not is_self and sender not in self.allowed_senders:
+            return False
         return True
 
-    def _listener_loop(self) -> None:
+    def _listener_loop(self, wcf: Any, stop: threading.Event) -> None:
         logger.info("WeChatFerry 消息监听线程已启动。")
-        while not self._stop_event.is_set():
-            if self._wcf is None:
-                break
+        while not stop.is_set() and not self._stop_event.is_set():
             try:
-                msg = self._wcf.get_msg(block=True)
+                msg = wcf.get_msg(block=True)
             except queue.Empty:
                 continue
             except Exception as exc:
-                if self._stop_event.is_set():
+                if stop.is_set():
                     break
                 logger.warning("读取微信消息异常: %s", exc)
                 time.sleep(1.0)
                 continue
 
-            if msg is None:
+            if msg is None or not self._is_target_message(msg):
                 continue
-
-            if not self._is_target_message(msg):
-                continue
-
             content = (getattr(msg, "content", "") or "").strip()
-            if not content:
-                continue
-
-            if self._is_echo_message(content):
-                logger.debug("忽略程序自身发出的回环消息。")
+            if not content or self._is_echo_message(content):
                 continue
 
             sender = getattr(msg, "sender", "") or self.target_wxid
             logger.info("收到微信消息 [%s]: %s", sender, content)
+            self._emit(
+                "message_received",
+                {"sender": sender, "content": content, "timestamp": time.time()},
+            )
             if self._on_message:
                 try:
                     self._on_message(sender, content)
                 except Exception as exc:
                     logger.exception("处理微信消息回调失败: %s", exc)
+        logger.info("WeChatFerry 消息监听线程已退出。")
