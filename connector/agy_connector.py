@@ -147,8 +147,8 @@ class WindowsUIInjector:
         self.window_title_keywords: list[str] = list(
             cfg.get("window_title_keywords", ["Antigravity", "Visual Studio Code"])
         )
-        # 优先点击窗口底部输入框（Antigravity 2.0 底部居中「描述任务或提出问题」输入框）
-        self.click_bottom_offset: int = int(cfg.get("click_bottom_offset", 52))
+        # 优先通过 UIA 定位输入框，兜底点击窗口底部输入框（距底边 96px，避开下方状态栏）
+        self.click_bottom_offset: int = int(cfg.get("click_bottom_offset", 96))
         self.focus_chat_hotkey: list[str] = list(cfg.get("focus_chat_hotkey", []))
         self.submit_key: str = str(cfg.get("submit_key", "enter")).lower()
         self.focus_delay = float(cfg.get("focus_delay_seconds", 0.3))
@@ -275,15 +275,52 @@ class WindowsUIInjector:
                 left, top, right, bottom = self._activate_hwnd(hwnd)
                 time.sleep(self.focus_delay)
 
-                w = max(0, right - left)
-                if self.click_bottom_offset > 0 and w > 200:
-                    click_x = int(left + w * 0.5)
-                    click_y = int(bottom - self.click_bottom_offset)
-                    pyautogui.click(click_x, click_y)
-                    time.sleep(0.15)
-                elif self.focus_chat_hotkey:
-                    pyautogui.hotkey(*self.focus_chat_hotkey)
-                    time.sleep(0.2)
+                focused_by_uia = False
+                try:
+                    import uiautomation as auto  # type: ignore
+
+                    with auto.UIAutomationInitializerInThread():
+                        win = auto.ControlFromHandle(hwnd)
+                        if win is not None and win.Exists(0.5):
+                            # 优先找包含「描述任务」/「提出问题」/「Ask」的最靠下编辑框
+                            edits: list[tuple[int, Any]] = []
+                            stack: list[tuple[Any, int]] = [(win, 0)]
+                            visited = 0
+                            while stack and visited < 500:
+                                ctrl, depth = stack.pop()
+                                visited += 1
+                                try:
+                                    ct = ctrl.ControlTypeName
+                                    nm = (ctrl.Name or "").lower()
+                                    if ct in ("EditControl", "DocumentControl"):
+                                        r = ctrl.BoundingRectangle
+                                        if (r.right - r.left) >= 150 and (r.bottom - r.top) >= 18:
+                                            priority = 1 if any(k in nm for k in ("描述任务", "提出问题", "ask", "message", "prompt")) else 0
+                                            edits.append((priority * 100000 + r.bottom, ctrl))
+                                    if depth < 14:
+                                        for ch in reversed(ctrl.GetChildren()):
+                                            stack.append((ch, depth + 1))
+                                except Exception:
+                                    continue
+                            if edits:
+                                edits.sort(key=lambda x: x[0], reverse=True)
+                                target_edit = edits[0][1]
+                                target_edit.Click(simulateMove=False)
+                                time.sleep(0.15)
+                                focused_by_uia = True
+                except Exception as exc:
+                    logger.debug("UIA 定位 Antigravity 输入框失败，降级为相对坐标点击: %s", exc)
+
+                if not focused_by_uia:
+                    w = max(0, right - left)
+                    if self.click_bottom_offset > 0 and w > 200:
+                        click_x = int(left + w * 0.55)
+                        click_y = int(bottom - self.click_bottom_offset)
+                        pyautogui.click(click_x, click_y)
+                        time.sleep(0.15)
+                    elif self.focus_chat_hotkey:
+                        pyautogui.hotkey(*self.focus_chat_hotkey)
+                        time.sleep(0.2)
 
                 pyperclip.copy(content)
                 time.sleep(0.05)
