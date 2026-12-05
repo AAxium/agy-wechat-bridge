@@ -87,6 +87,37 @@ def _get_weixin4_pids() -> set[int]:
     return pids
 
 
+def _enable_dpi_awareness() -> None:
+    """启用 Per-Monitor V2 DPI 感知，确保抓图与点击在任意缩放与多屏下一致。"""
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _get_dpi_scale(hwnd: int) -> float:
+    try:
+        dpi = ctypes.windll.user32.GetDpiForWindow(hwnd)
+        if dpi and dpi > 0:
+            return float(dpi) / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def _click_physical(x: int, y: int) -> None:
+    """Win32 物理像素点击，兼容多屏负坐标与任意 DPI 缩放。"""
+    user32 = ctypes.windll.user32
+    user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.03)
+    user32.mouse_event(0x0002, 0, 0, 0, 0)
+    time.sleep(0.03)
+    user32.mouse_event(0x0004, 0, 0, 0, 0)
+
+
 def _get_window_rect(hwnd: int) -> tuple[int, int, int, int]:
     rect = wintypes.RECT()
     ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect))
@@ -165,6 +196,7 @@ class Weixin4Driver:
     """微信 4.x 视觉 (RapidOCR) + 快捷键驱动。"""
 
     def __init__(self, poll_interval_seconds: float = 1.2) -> None:
+        _enable_dpi_awareness()
         self.poll_interval_seconds = max(0.5, float(poll_interval_seconds))
         self._ui_lock = threading.RLock()
         self._hwnd: Optional[int] = None
@@ -266,6 +298,67 @@ class Weixin4Driver:
             return FILEHELPER_NAMES
         return (target_wxid,)
 
+    @staticmethod
+    def _detect_chat_layout(
+        full_img: Any,
+        w: int,
+        h: int,
+        dpi_scale: float = 1.0,
+    ) -> tuple[int, int, int]:
+        """自动检测微信 4.x 窗口的 (chat_left, header_bottom, input_top) 相对坐标。
+
+        结合 NumPy 边缘梯度检测真实分割线，并带 DPI 比例兜底，适配任意分辨率/缩放/窗口拖拽大小。
+        """
+        default_chat_left = min(int(round(310 * dpi_scale)), int(w * 0.34))
+        default_header_bottom = min(int(round(58 * dpi_scale)), int(h * 0.14))
+        default_input_top = h - min(int(round(138 * dpi_scale)), int(h * 0.28))
+
+        if full_img is None:
+            return default_chat_left, default_header_bottom, default_input_top
+
+        try:
+            import numpy as np  # type: ignore
+
+            gray = np.asarray(full_img.convert("L"), dtype=np.float32)
+            gh, gw = gray.shape
+            if gh < 200 or gw < 300:
+                return default_chat_left, default_header_bottom, default_input_top
+
+            # 1. 检测左侧会话栏与右侧聊天区的竖向分割线 (20% ~ 45% 宽度)
+            vx1, vx2 = int(gw * 0.20), int(gw * 0.45)
+            vy1, vy2 = int(gh * 0.15), int(gh * 0.85)
+            chat_left = default_chat_left
+            if vx2 > vx1 + 10 and vy2 > vy1 + 40:
+                band = gray[vy1:vy2, vx1:vx2]
+                # 分割线特征：列内像素方差极小，且与相邻列有明显灰度跳变
+                col_diff = np.abs(np.diff(band, axis=1)).mean(axis=0)
+                col_std = band[:, :-1].std(axis=0)
+                score = col_diff / (col_std + 4.0)
+                best_i = int(np.argmax(score))
+                if float(score[best_i]) > 0.35 and float(col_diff[best_i]) > 2.0:
+                    chat_left = vx1 + best_i + 1
+
+            # 2. 检测右侧消息区与底部输入框的横向分割线 (52% ~ 86% 高度)
+            hx1 = min(gw - 20, chat_left + 15)
+            hx2 = gw - 15
+            hy1, hy2 = int(gh * 0.52), int(gh * 0.86)
+            input_top = default_input_top
+            if hx2 > hx1 + 60 and hy2 > hy1 + 20:
+                hband = gray[hy1:hy2, hx1:hx2]
+                row_diff = np.abs(np.diff(hband, axis=0)).mean(axis=1)
+                row_std = hband[:-1, :].std(axis=1)
+                hscore = row_diff / (row_std + 4.0)
+                best_j = int(np.argmax(hscore))
+                if float(hscore[best_j]) > 0.35 and float(row_diff[best_j]) > 2.0:
+                    input_top = hy1 + best_j + 1
+
+            # 安全范围保护
+            chat_left = max(int(w * 0.18), min(chat_left, int(w * 0.48)))
+            input_top = max(int(h * 0.50), min(input_top, h - max(70, int(75 * dpi_scale))))
+            return chat_left, default_header_bottom, input_top
+        except Exception:
+            return default_chat_left, default_header_bottom, default_input_top
+
     def get_sessions(self) -> list[dict[str, str]]:
         """返回文件传输助手 + 左侧会话栏 OCR 识别到的可见会话。"""
         result: list[dict[str, str]] = [
@@ -282,23 +375,26 @@ class Weixin4Driver:
                 return result
             left, top, right, bottom = _get_window_rect(hwnd)
             w, h = right - left, bottom - top
-            if w < 480 or h < 360:
+            if w < 420 or h < 320:
                 return result
 
             try:
                 import numpy as np  # type: ignore
 
-                # 微信 4.x 左侧会话栏区域（相对窗口左上角坐标）
-                sx1 = 95
-                sy1 = 65
-                sx2 = min(310, int(w * 0.34))
-                sy2 = h - 20
-                if sx2 <= sx1 + 40 or sy2 <= sy1 + 40:
-                    return result
-
+                dpi_scale = _get_dpi_scale(hwnd)
                 full_img = self._capture_window_pil(hwnd)
                 if full_img is None:
                     return result
+                chat_left, header_bottom, _input_top = self._detect_chat_layout(
+                    full_img, w, h, dpi_scale
+                )
+                sx1 = int(round(90 * dpi_scale))
+                sy1 = header_bottom
+                sx2 = max(sx1 + 60, chat_left - 6)
+                sy2 = h - int(round(16 * dpi_scale))
+                if sx2 <= sx1 + 40 or sy2 <= sy1 + 40:
+                    return result
+
                 img = full_img.crop((sx1, sy1, sx2, sy2))
                 ocr = self._get_ocr()
                 items, _ = ocr(np.array(img))
@@ -444,21 +540,24 @@ class Weixin4Driver:
     def _grab_message_area(self, hwnd: int) -> Any:
         left, top, right, bottom = _get_window_rect(hwnd)
         w, h = right - left, bottom - top
-        if w < 480 or h < 360:
-            return None
-
-        # 右侧消息区域（相对窗口左上角坐标，精准贴合输入框上沿）
-        rx1 = min(315, int(w * 0.34))
-        ry1 = 58
-        rx2 = w - 16
-        ry2 = h - min(138, int(h * 0.27))
-        if rx2 <= rx1 + 120 or ry2 <= ry1 + 80:
+        if w < 420 or h < 320:
             return None
 
         try:
+            dpi_scale = _get_dpi_scale(hwnd)
             full_img = self._capture_window_pil(hwnd)
-            if full_img is not None:
-                return full_img.crop((rx1, ry1, rx2, ry2))
+            if full_img is None:
+                return None
+            chat_left, header_bottom, input_top = self._detect_chat_layout(
+                full_img, w, h, dpi_scale
+            )
+            rx1 = chat_left + 4
+            ry1 = header_bottom
+            rx2 = w - 12
+            ry2 = input_top - 4
+            if rx2 <= rx1 + 100 or ry2 <= ry1 + 60:
+                return None
+            return full_img.crop((rx1, ry1, rx2, ry2))
         except Exception as exc:
             logger.debug("PrintWindow 抓图失败，跳过本轮轮询: %s", exc)
         return None
@@ -579,12 +678,21 @@ class Weixin4Driver:
             _activate_hwnd(hwnd)
             left, top, right, bottom = _get_window_rect(hwnd)
             w, h = right - left, bottom - top
-            if w < 480 or h < 360:
+            if w < 420 or h < 320:
                 return False
 
-            # 点击右侧底部输入区中心（避开左侧会话栏、上方工具栏和右下发送按钮）
-            click_x = int(left + max(350, w * 0.55))
-            click_y = int(bottom - 95)
+            # 动态检测输入框区域中心，适配任意分辨率、DPI 与窗口拖拽大小
+            dpi_scale = _get_dpi_scale(hwnd)
+            full_img = None
+            try:
+                full_img = self._capture_window_pil(hwnd)
+            except Exception:
+                pass
+            chat_left, _header_bottom, input_top = self._detect_chat_layout(
+                full_img, w, h, dpi_scale
+            )
+            click_x = int(left + chat_left + (w - chat_left) * 0.45)
+            click_y = int(top + input_top + (h - input_top) * 0.45)
 
             prev_clip = None
             try:
@@ -594,7 +702,7 @@ class Weixin4Driver:
 
             try:
                 self._record_sent_lines(content)
-                pyautogui.click(click_x, click_y)
+                _click_physical(click_x, click_y)
                 time.sleep(0.1)
                 pyperclip.copy(content)
                 time.sleep(0.05)

@@ -135,10 +135,54 @@ class CommandInbox:
         return None
 
 
+def _enable_dpi_awareness() -> None:
+    """启用 Per-Monitor V2 DPI 感知，确保 Win32/UIA 坐标在任意缩放与多屏下一致。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            import ctypes
+
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _get_dpi_scale(hwnd: int) -> float:
+    """获取指定窗口所在显示器的 DPI 缩放比例（1.0 / 1.25 / 1.5 / 2.0 等）。"""
+    try:
+        import ctypes
+
+        dpi = ctypes.windll.user32.GetDpiForWindow(hwnd)
+        if dpi and dpi > 0:
+            return float(dpi) / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def _click_physical(x: int, y: int) -> None:
+    """使用 Win32 物理坐标点击（兼容多显示器负坐标与任意 DPI 缩放）。"""
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.03)
+    user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+    time.sleep(0.03)
+    user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+
+
 class WindowsUIInjector:
-    """将微信发来的异步指令通过剪贴板与点击/快捷键注入 Antigravity 聊天输入框。"""
+    """将微信发来的异步指令通过 DPI 自适应 UIA / 坐标点击 + 剪贴板注入 Antigravity 聊天输入框。"""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
+        _enable_dpi_awareness()
         self.enabled = bool(cfg.get("enabled", True))
         self.only_when_no_waiter = bool(cfg.get("only_when_no_waiter", True))
         self.process_names: list[str] = [
@@ -147,8 +191,8 @@ class WindowsUIInjector:
         self.window_title_keywords: list[str] = list(
             cfg.get("window_title_keywords", ["Antigravity", "Visual Studio Code"])
         )
-        # 优先通过 UIA 定位输入框，兜底点击窗口底部输入框（距底边 96px，避开下方状态栏）
-        self.click_bottom_offset: int = int(cfg.get("click_bottom_offset", 96))
+        # 兜底点击的逻辑像素基准偏移（96 DPI 下的 DIP 值，运行时自动乘以显示器 DPI 缩放）
+        self.click_bottom_dip: int = int(cfg.get("click_bottom_dip", 82))
         self.focus_chat_hotkey: list[str] = list(cfg.get("focus_chat_hotkey", []))
         self.submit_key: str = str(cfg.get("submit_key", "enter")).lower()
         self.focus_delay = float(cfg.get("focus_delay_seconds", 0.3))
@@ -274,53 +318,97 @@ class WindowsUIInjector:
             try:
                 left, top, right, bottom = self._activate_hwnd(hwnd)
                 time.sleep(self.focus_delay)
+                w = max(1, right - left)
+                h = max(1, bottom - top)
+                dpi_scale = _get_dpi_scale(hwnd)
 
                 focused_by_uia = False
+                focus_method = "fallback_coord"
                 try:
                     import uiautomation as auto  # type: ignore
 
                     with auto.UIAutomationInitializerInThread():
                         win = auto.ControlFromHandle(hwnd)
-                        if win is not None and win.Exists(0.5):
-                            # 优先找包含「描述任务」/「提出问题」/「Ask」的最靠下编辑框
-                            edits: list[tuple[int, Any]] = []
+                        if win is not None and win.Exists(0.6):
+                            # 遍历 UIA 树，按关键字 + 位置打分定位底部聊天输入框（完全与分辨率/缩放无关）
+                            edits: list[tuple[int, int, int, Any]] = []
                             stack: list[tuple[Any, int]] = [(win, 0)]
                             visited = 0
-                            while stack and visited < 500:
+                            min_edit_w = max(120, int(w * 0.20))
+                            min_edit_h = max(14, int(14 * dpi_scale))
+                            while stack and visited < 1500:
                                 ctrl, depth = stack.pop()
                                 visited += 1
                                 try:
                                     ct = ctrl.ControlTypeName
                                     nm = (ctrl.Name or "").lower()
+                                    aid = (ctrl.AutomationId or "").lower()
                                     if ct in ("EditControl", "DocumentControl"):
                                         r = ctrl.BoundingRectangle
-                                        if (r.right - r.left) >= 150 and (r.bottom - r.top) >= 18:
-                                            priority = 1 if any(k in nm for k in ("描述任务", "提出问题", "ask", "message", "prompt")) else 0
-                                            edits.append((priority * 100000 + r.bottom, ctrl))
-                                    if depth < 14:
+                                        ew = r.right - r.left
+                                        eh = r.bottom - r.top
+                                        cx = (r.left + r.right) // 2
+                                        cy = (r.top + r.bottom) // 2
+                                        in_window = (
+                                            left <= cx <= right and top <= cy <= bottom
+                                        )
+                                        if in_window and ew >= min_edit_w and eh >= min_edit_h:
+                                            kw_hit = any(
+                                                k in nm or k in aid
+                                                for k in (
+                                                    "描述任务",
+                                                    "提出问题",
+                                                    "ask",
+                                                    "message",
+                                                    "prompt",
+                                                    "chat",
+                                                    "composer",
+                                                    "输入",
+                                                )
+                                            )
+                                            # 排除顶部搜索框（位于窗口上半部分且含 search/搜索）
+                                            is_search = (
+                                                "search" in nm or "搜索" in nm
+                                            ) and cy < top + h * 0.35
+                                            if not is_search:
+                                                in_bottom_half = 1 if cy > top + h * 0.5 else 0
+                                                score = (
+                                                    (200000 if kw_hit else 0)
+                                                    + (50000 if in_bottom_half else 0)
+                                                    + cy
+                                                )
+                                                edits.append((score, cx, cy, ctrl))
+                                    if depth < 18:
                                         for ch in reversed(ctrl.GetChildren()):
                                             stack.append((ch, depth + 1))
                                 except Exception:
                                     continue
                             if edits:
                                 edits.sort(key=lambda x: x[0], reverse=True)
-                                target_edit = edits[0][1]
-                                target_edit.Click(simulateMove=False)
+                                _score, cx, cy, target_edit = edits[0]
+                                try:
+                                    target_edit.SetFocus()
+                                except Exception:
+                                    pass
+                                _click_physical(cx, cy)
                                 time.sleep(0.15)
                                 focused_by_uia = True
+                                focus_method = f"uia({cx},{cy})"
                 except Exception as exc:
-                    logger.debug("UIA 定位 Antigravity 输入框失败，降级为相对坐标点击: %s", exc)
+                    logger.debug("UIA 定位 Antigravity 输入框失败，降级为 DPI 比例坐标点击: %s", exc)
 
                 if not focused_by_uia:
-                    w = max(0, right - left)
-                    if self.click_bottom_offset > 0 and w > 200:
-                        click_x = int(left + w * 0.55)
-                        click_y = int(bottom - self.click_bottom_offset)
-                        pyautogui.click(click_x, click_y)
-                        time.sleep(0.15)
-                    elif self.focus_chat_hotkey:
+                    scaled_offset = int(round(self.click_bottom_dip * dpi_scale))
+                    # 按窗口高度做安全夹紧，兼容任意小窗/半屏/4K 全屏
+                    scaled_offset = max(int(h * 0.08), min(scaled_offset, int(h * 0.22)))
+                    click_x = int(left + w * 0.55)
+                    click_y = int(bottom - scaled_offset)
+                    _click_physical(click_x, click_y)
+                    time.sleep(0.15)
+                    focus_method = f"dpi_coord({click_x},{click_y},scale={dpi_scale:.2f})"
+                    if self.focus_chat_hotkey:
                         pyautogui.hotkey(*self.focus_chat_hotkey)
-                        time.sleep(0.2)
+                        time.sleep(0.15)
 
                 pyperclip.copy(content)
                 time.sleep(0.05)
@@ -332,8 +420,13 @@ class WindowsUIInjector:
                 elif self.submit_key == "enter":
                     pyautogui.press("enter")
 
-                logger.info("已将微信指令注入窗口 [%s]: %s", title, content[:80])
-                return True, f"injected into {title}"
+                logger.info(
+                    "已将微信指令注入窗口 [%s] via %s: %s",
+                    title,
+                    focus_method,
+                    content[:80],
+                )
+                return True, f"injected into {title} via {focus_method}"
             except Exception as exc:
                 msg = f"UI 注入执行异常: {exc}"
                 logger.exception(msg)

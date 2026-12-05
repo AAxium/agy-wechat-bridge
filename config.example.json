@@ -77,7 +77,7 @@
       "only_when_no_waiter": true,
       "process_names": ["Antigravity.exe"],
       "window_title_keywords": ["Antigravity", "Visual Studio Code"],
-      "click_bottom_offset": 96,
+      "click_bottom_dip": 82,
       "focus_chat_hotkey": [],
       "submit_key": "enter",
       "focus_delay_seconds": 0.3,
