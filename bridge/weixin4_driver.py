@@ -281,24 +281,25 @@ class Weixin4Driver:
                 return result
 
             try:
+                import numpy as np  # type: ignore
                 from PIL import ImageGrab  # type: ignore
 
-                # 微信 4.x 左侧会话栏区域（避开最左图标栏 60px 与顶部搜索框 65px）
-                sx1 = left + 105
+                # 微信 4.x 左侧会话栏区域（避开最左图标栏+头像约 95px 与顶部搜索框 65px）
+                sx1 = left + 95
                 sy1 = top + 65
-                sx2 = left + min(305, int(w * 0.33))
+                sx2 = left + min(310, int(w * 0.34))
                 sy2 = bottom - 20
                 if sx2 <= sx1 + 40 or sy2 <= sy1 + 40:
                     return result
 
                 img = ImageGrab.grab(bbox=(sx1, sy1, sx2, sy2), all_screens=True)
                 ocr = self._get_ocr()
-                items, _ = ocr(img)
+                items, _ = ocr(np.array(img))
                 if not items:
                     return result
 
                 for _box, text, score in items:
-                    if score < 0.72:
+                    if score < 0.65:
                         continue
                     name = (text or "").strip()
                     if (
@@ -312,7 +313,7 @@ class Weixin4Driver:
                     seen.add(name)
                     result.append({"wxid": name, "name": name, "remark": "", "code": ""})
             except Exception as exc:
-                logger.debug("左侧会话栏 OCR 提取失败（将仅返回文件传输助手）: %s", exc)
+                logger.warning("左侧会话栏 OCR 提取失败（将仅返回文件传输助手）: %s", exc)
         return result
 
     def ensure_session_open(self, target_wxid: str) -> bool:
@@ -411,8 +412,10 @@ class Weixin4Driver:
         return hashlib.md5(small.tobytes()).hexdigest()
 
     def _ocr_lines(self, img: Any) -> list[str]:
+        import numpy as np  # type: ignore
+
         ocr = self._get_ocr()
-        items, _ = ocr(img)
+        items, _ = ocr(np.array(img))
         if not items:
             return []
         lines: list[str] = []

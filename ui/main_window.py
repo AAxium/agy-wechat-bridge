@@ -347,7 +347,7 @@ class MainWindow(QMainWindow):
         srow = QHBoxLayout()
         srow.setSpacing(6)
         self.ed_search = QLineEdit()
-        self.ed_search.setPlaceholderText("搜索昵称 / 备注 / wxid")
+        self.ed_search.setPlaceholderText("搜索或直接输入好友/群名称后回车切换")
         self.ed_search.setClearButtonEnabled(True)
         self.cmb_session_type = QComboBox()
         for label, value in SESSION_FILTERS:
@@ -366,8 +366,14 @@ class MainWindow(QMainWindow):
         self.lbl_session_count.setObjectName("Muted")
         s.addWidget(self.lbl_session_count)
 
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
         self.btn_switch_session = QPushButton("切换到所选会话")
-        s.addWidget(self.btn_switch_session)
+        self.btn_direct_session = QPushButton("按输入名称直达")
+        self.btn_direct_session.setToolTip("微信 4.x 支持输入任意好友备注/群名，直接通过微信搜索切换")
+        btn_row.addWidget(self.btn_switch_session, 1)
+        btn_row.addWidget(self.btn_direct_session)
+        s.addLayout(btn_row)
         lay.addWidget(session_card, 1)
         return panel
 
@@ -455,9 +461,11 @@ class MainWindow(QMainWindow):
         self.cb_tray.toggled.connect(self._on_tray_toggled)
 
         self.ed_search.textChanged.connect(self._apply_session_filter)
+        self.ed_search.returnPressed.connect(self._switch_direct_session)
         self.cmb_session_type.currentIndexChanged.connect(self._apply_session_filter)
         self.btn_refresh_sessions.clicked.connect(lambda: c.refresh_sessions(refresh=True))
         self.btn_switch_session.clicked.connect(self._switch_selected_session)
+        self.btn_direct_session.clicked.connect(self._switch_direct_session)
         self.list_sessions.itemDoubleClicked.connect(lambda _item: self._switch_selected_session())
 
         self.btn_test_push.clicked.connect(c.send_test_push)
@@ -723,11 +731,22 @@ class MainWindow(QMainWindow):
     def _switch_selected_session(self) -> None:
         item = self.list_sessions.currentItem()
         if item is None:
-            self.show_notice("warning", "提示", "请先在列表中选择一个会话")
+            if self.ed_search.text().strip():
+                self._switch_direct_session()
+                return
+            self.show_notice("warning", "提示", "请先在列表中选择一个会话，或在上方输入好友/群名称")
             return
         s = item.data(Qt.ItemDataRole.UserRole) or {}
         if s.get("wxid"):
             self.c.switch_session(s["wxid"], s.get("display", ""))
+
+    def _switch_direct_session(self) -> None:
+        name = self.ed_search.text().strip()
+        if not name:
+            self.show_notice("warning", "提示", "请先在搜索框输入好友昵称、备注或群名称")
+            return
+        wxid = "filehelper" if name in ("文件传输助手", "filehelper") else name
+        self.c.switch_session(wxid, name)
 
     # ------------------------------------------------------------------
     # 日志
