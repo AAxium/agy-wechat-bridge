@@ -156,32 +156,29 @@ class WindowsUIInjector:
         self._lock = threading.Lock()
 
     def _find_target_hwnd(self) -> tuple[Optional[int], str]:
-        """按进程名优先、标题关键字兜底查找 Antigravity 主窗口句柄。"""
+        """直接通过 Win32 QueryFullProcessImageNameW 按进程名精准查找 Antigravity 主窗口。"""
         import ctypes
-        import subprocess
         from ctypes import wintypes
 
-        target_pids: set[int] = set()
-        for pname in self.process_names:
-            try:
-                out = subprocess.check_output(
-                    ["tasklist", "/FI", f"IMAGENAME eq {pname}", "/NH", "/FO", "CSV"],
-                    text=True,
-                    encoding="mbcs",
-                    errors="ignore",
-                    timeout=3.0,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                for line in out.splitlines():
-                    parts = [p.strip('"') for p in line.split(",")]
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        target_pids.add(int(parts[1]))
-            except Exception:
-                continue
-
         user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
         by_pid: list[tuple[int, int, str]] = []
         by_title: list[tuple[int, int, str]] = []
+
+        def _get_exe_name(pid: int) -> str:
+            hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not hproc:
+                return ""
+            try:
+                buf = ctypes.create_unicode_buffer(512)
+                size = wintypes.DWORD(512)
+                if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                    return os.path.basename(buf.value).lower()
+                return ""
+            finally:
+                kernel32.CloseHandle(hproc)
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def _cb(hwnd: int, _lp: int) -> bool:
@@ -200,10 +197,10 @@ class WindowsUIInjector:
                 return True
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value in target_pids:
+            exe_name = _get_exe_name(pid.value)
+            if exe_name in self.process_names:
                 by_pid.append((w * h, hwnd, title))
             elif any(kw.lower() in title.lower() for kw in self.window_title_keywords):
-                # 避免误匹配自身桌面端 "Agy WeChat Bridge"
                 if "agy wechat bridge" not in title.lower():
                     by_title.append((w * h, hwnd, title))
             return True
