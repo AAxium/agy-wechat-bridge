@@ -136,21 +136,115 @@ class CommandInbox:
 
 
 class WindowsUIInjector:
-    """将微信发来的异步指令通过剪贴板与快捷键注入 Antigravity 聊天输入框。"""
+    """将微信发来的异步指令通过剪贴板与点击/快捷键注入 Antigravity 聊天输入框。"""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.enabled = bool(cfg.get("enabled", True))
         self.only_when_no_waiter = bool(cfg.get("only_when_no_waiter", True))
+        self.process_names: list[str] = [
+            p.lower() for p in cfg.get("process_names", ["antigravity.exe"])
+        ]
         self.window_title_keywords: list[str] = list(
             cfg.get("window_title_keywords", ["Antigravity", "Visual Studio Code"])
         )
-        self.focus_chat_hotkey: list[str] = list(
-            cfg.get("focus_chat_hotkey", ["ctrl", "l"])
-        )
+        # 优先点击窗口底部输入框（Antigravity 2.0 底部居中「描述任务或提出问题」输入框）
+        self.click_bottom_offset: int = int(cfg.get("click_bottom_offset", 52))
+        self.focus_chat_hotkey: list[str] = list(cfg.get("focus_chat_hotkey", []))
         self.submit_key: str = str(cfg.get("submit_key", "enter")).lower()
-        self.focus_delay = float(cfg.get("focus_delay_seconds", 0.35))
+        self.focus_delay = float(cfg.get("focus_delay_seconds", 0.3))
         self.paste_delay = float(cfg.get("paste_delay_seconds", 0.25))
         self._lock = threading.Lock()
+
+    def _find_target_hwnd(self) -> tuple[Optional[int], str]:
+        """按进程名优先、标题关键字兜底查找 Antigravity 主窗口句柄。"""
+        import ctypes
+        import subprocess
+        from ctypes import wintypes
+
+        target_pids: set[int] = set()
+        for pname in self.process_names:
+            try:
+                out = subprocess.check_output(
+                    ["tasklist", "/FI", f"IMAGENAME eq {pname}", "/NH", "/FO", "CSV"],
+                    text=True,
+                    encoding="mbcs",
+                    errors="ignore",
+                    timeout=3.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                for line in out.splitlines():
+                    parts = [p.strip('"') for p in line.split(",")]
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        target_pids.add(int(parts[1]))
+            except Exception:
+                continue
+
+        user32 = ctypes.windll.user32
+        by_pid: list[tuple[int, int, str]] = []
+        by_title: list[tuple[int, int, str]] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd: int, _lp: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            title_buf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, title_buf, 256)
+            title = title_buf.value.strip()
+            if not title:
+                return True
+            rect = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            w = max(0, rect.right - rect.left)
+            h = max(0, rect.bottom - rect.top)
+            if w < 300 or h < 200:
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in target_pids:
+                by_pid.append((w * h, hwnd, title))
+            elif any(kw.lower() in title.lower() for kw in self.window_title_keywords):
+                # 避免误匹配自身桌面端 "Agy WeChat Bridge"
+                if "agy wechat bridge" not in title.lower():
+                    by_title.append((w * h, hwnd, title))
+            return True
+
+        user32.EnumWindows(_cb, 0)
+        if by_pid:
+            by_pid.sort(reverse=True)
+            return by_pid[0][1], by_pid[0][2]
+        if by_title:
+            by_title.sort(reverse=True)
+            return by_title[0][1], by_title[0][2]
+        return None, ""
+
+    @staticmethod
+    def _activate_hwnd(hwnd: int) -> tuple[int, int, int, int]:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            time.sleep(0.2)
+
+        fg = user32.GetForegroundWindow()
+        if fg != hwnd:
+            cur_tid = kernel32.GetCurrentThreadId()
+            fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+            attached = False
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+            try:
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                if attached:
+                    user32.AttachThreadInput(fg_tid, cur_tid, False)
+
+        rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        return rect.left, rect.top, rect.right, rect.bottom
 
     def inject(self, text: str) -> tuple[bool, str]:
         if not self.enabled:
@@ -162,27 +256,15 @@ class WindowsUIInjector:
         with self._lock:
             try:
                 import pyautogui  # type: ignore
-                import pygetwindow as gw  # type: ignore
                 import pyperclip  # type: ignore
             except ImportError as exc:
-                msg = f"缺少 UI 注入依赖 (pyautogui/pygetwindow/pyperclip): {exc}"
+                msg = f"缺少 UI 注入依赖 (pyautogui/pyperclip): {exc}"
                 logger.warning(msg)
                 return False, msg
 
-            target_win = None
-            try:
-                for keyword in self.window_title_keywords:
-                    matches = gw.getWindowsWithTitle(keyword)
-                    if matches:
-                        target_win = matches[0]
-                        break
-            except Exception as exc:
-                msg = f"枚举目标窗口失败: {exc}"
-                logger.warning(msg)
-                return False, msg
-
-            if target_win is None:
-                msg = f"未找到标题包含 {self.window_title_keywords} 的窗口"
+            hwnd, title = self._find_target_hwnd()
+            if not hwnd:
+                msg = f"未找到 Antigravity 窗口 (processes={self.process_names})"
                 logger.warning(msg)
                 return False, msg
 
@@ -193,12 +275,16 @@ class WindowsUIInjector:
                 previous_clipboard = None
 
             try:
-                if getattr(target_win, "isMinimized", False):
-                    target_win.restore()
-                target_win.activate()
+                left, top, right, bottom = self._activate_hwnd(hwnd)
                 time.sleep(self.focus_delay)
 
-                if self.focus_chat_hotkey:
+                w = max(0, right - left)
+                if self.click_bottom_offset > 0 and w > 200:
+                    click_x = int(left + w * 0.5)
+                    click_y = int(bottom - self.click_bottom_offset)
+                    pyautogui.click(click_x, click_y)
+                    time.sleep(0.15)
+                elif self.focus_chat_hotkey:
                     pyautogui.hotkey(*self.focus_chat_hotkey)
                     time.sleep(0.2)
 
@@ -212,12 +298,8 @@ class WindowsUIInjector:
                 elif self.submit_key == "enter":
                     pyautogui.press("enter")
 
-                logger.info(
-                    "已将微信指令注入窗口 [%s]: %s",
-                    getattr(target_win, "title", "unknown"),
-                    content[:80],
-                )
-                return True, f"injected into {getattr(target_win, 'title', 'window')}"
+                logger.info("已将微信指令注入窗口 [%s]: %s", title, content[:80])
+                return True, f"injected into {title}"
             except Exception as exc:
                 msg = f"UI 注入执行异常: {exc}"
                 logger.exception(msg)

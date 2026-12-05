@@ -75,10 +75,12 @@
     "ui_inject": {
       "enabled": true,
       "only_when_no_waiter": true,
+      "process_names": ["Antigravity.exe"],
       "window_title_keywords": ["Antigravity", "Visual Studio Code"],
-      "focus_chat_hotkey": ["ctrl", "l"],
+      "click_bottom_offset": 52,
+      "focus_chat_hotkey": [],
       "submit_key": "enter",
-      "focus_delay_seconds": 0.35,
+      "focus_delay_seconds": 0.3,
       "paste_delay_seconds": 0.25
     }
   },
