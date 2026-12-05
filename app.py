@@ -51,6 +51,8 @@ def _setup_logging(level_name: str, has_console: bool) -> str:
         handlers=handlers or [logging.NullHandler()],
         force=True,
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     return log_file
 
 

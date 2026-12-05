@@ -299,7 +299,11 @@ class Weixin4Driver:
                     return result
 
                 for _box, text, score in items:
-                    if score < 0.65:
+                    try:
+                        conf = float(score)
+                    except (TypeError, ValueError):
+                        conf = 1.0
+                    if conf < 0.65:
                         continue
                     name = (text or "").strip()
                     if (
@@ -420,7 +424,11 @@ class Weixin4Driver:
             return []
         lines: list[str] = []
         for _box, text, score in items:
-            if score < 0.65:
+            try:
+                conf = float(score)
+            except (TypeError, ValueError):
+                conf = 1.0
+            if conf < 0.65:
                 continue
             s = (text or "").strip()
             if s and not _TIME_LINE_RE.match(s):
@@ -455,7 +463,7 @@ class Weixin4Driver:
             try:
                 lines = self._ocr_lines(img)
             except Exception as exc:
-                logger.debug("RapidOCR 识别异常: %s", exc)
+                logger.warning("RapidOCR 识别异常: %s", exc)
                 return []
 
             if not self._baseline_initialized:
