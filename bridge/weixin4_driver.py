@@ -43,6 +43,11 @@ _BOT_NOISE_SUBSTRINGS = (
     "微信指令帮助",
     "待选选项",
     "未能连接到",
+    "等待回复时",
+    "空闲时发新指令",
+    "查询当前状态",
+    "取消当前任务",
+    "查看帮助",
 )
 
 
@@ -282,17 +287,19 @@ class Weixin4Driver:
 
             try:
                 import numpy as np  # type: ignore
-                from PIL import ImageGrab  # type: ignore
 
-                # 微信 4.x 左侧会话栏区域（避开最左图标栏+头像约 95px 与顶部搜索框 65px）
-                sx1 = left + 95
-                sy1 = top + 65
-                sx2 = left + min(310, int(w * 0.34))
-                sy2 = bottom - 20
+                # 微信 4.x 左侧会话栏区域（相对窗口左上角坐标）
+                sx1 = 95
+                sy1 = 65
+                sx2 = min(310, int(w * 0.34))
+                sy2 = h - 20
                 if sx2 <= sx1 + 40 or sy2 <= sy1 + 40:
                     return result
 
-                img = ImageGrab.grab(bbox=(sx1, sy1, sx2, sy2), all_screens=True)
+                full_img = self._capture_window_pil(hwnd)
+                if full_img is None:
+                    return result
+                img = full_img.crop((sx1, sy1, sx2, sy2))
                 ocr = self._get_ocr()
                 items, _ = ocr(np.array(img))
                 if not items:
@@ -393,22 +400,68 @@ class Weixin4Driver:
                 return True
         return False
 
-    def _grab_message_area(self, hwnd: int) -> Any:
-        from PIL import ImageGrab  # type: ignore
+    @staticmethod
+    def _capture_window_pil(hwnd: int) -> Any:
+        """使用 PrintWindow(PW_RENDERFULLCONTENT) 抓取指定窗口自身画面，避免被其他窗口遮挡。"""
+        import win32gui  # type: ignore
+        import win32ui  # type: ignore
+        from PIL import Image  # type: ignore
 
+        left, top, right, bottom = _get_window_rect(hwnd)
+        w, h = right - left, bottom - top
+        if w <= 0 or h <= 0:
+            return None
+
+        hwnd_dc = win32gui.GetWindowDC(hwnd)
+        mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+        save_dc = mfc_dc.CreateCompatibleDC()
+        bitmap = win32ui.CreateBitmap()
+        bitmap.CreateCompatibleBitmap(mfc_dc, w, h)
+        save_dc.SelectObject(bitmap)
+        try:
+            # PW_RENDERFULLCONTENT = 2，支持 DirectComposition / Qt GPU 窗口
+            ok = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)
+            if not ok:
+                return None
+            bmpinfo = bitmap.GetInfo()
+            bmpstr = bitmap.GetBitmapBits(True)
+            img = Image.frombuffer(
+                "RGB",
+                (bmpinfo["bmWidth"], bmpinfo["bmHeight"]),
+                bmpstr,
+                "raw",
+                "BGRX",
+                0,
+                1,
+            )
+            return img
+        finally:
+            win32gui.DeleteObject(bitmap.GetHandle())
+            save_dc.DeleteDC()
+            mfc_dc.DeleteDC()
+            win32gui.ReleaseDC(hwnd, hwnd_dc)
+
+    def _grab_message_area(self, hwnd: int) -> Any:
         left, top, right, bottom = _get_window_rect(hwnd)
         w, h = right - left, bottom - top
         if w < 480 or h < 360:
             return None
 
-        # 右侧消息区域：跳过左侧导航+会话栏 (~315px)、顶部标题栏 (62px)、底部输入框 (185px)
-        x1 = left + min(315, int(w * 0.34))
-        y1 = top + 62
-        x2 = right - 18
-        y2 = bottom - 185
-        if x2 <= x1 + 120 or y2 <= y1 + 80:
+        # 右侧消息区域（相对窗口左上角坐标）
+        rx1 = min(315, int(w * 0.34))
+        ry1 = 62
+        rx2 = w - 18
+        ry2 = h - 185
+        if rx2 <= rx1 + 120 or ry2 <= ry1 + 80:
             return None
-        return ImageGrab.grab(bbox=(x1, y1, x2, y2), all_screens=True)
+
+        try:
+            full_img = self._capture_window_pil(hwnd)
+            if full_img is not None:
+                return full_img.crop((rx1, ry1, rx2, ry2))
+        except Exception as exc:
+            logger.debug("PrintWindow 抓图失败，跳过本轮轮询: %s", exc)
+        return None
 
     @staticmethod
     def _image_hash(img: Any) -> str:
@@ -497,8 +550,8 @@ class Weixin4Driver:
             filtered = [ln for ln in raw_new if not self._is_bot_or_sent_line(ln)]
             if not filtered:
                 return []
-            # 同一批出现的多行合并为一条回复文本
-            return ["\n".join(filtered)]
+            # 逐条返回，避免 /help 与 #agy 指令被拼在同一条字符串里导致前缀解析失败
+            return filtered
 
     # ------------------------------------------------------------------
     # 发送文本

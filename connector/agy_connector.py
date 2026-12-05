@@ -282,7 +282,11 @@ def receive_wechat_command(payload: WeChatCommandPayload) -> dict[str, Any]:
         not ui_injector.only_when_no_waiter or not has_waiter
     )
     if should_inject:
-        injected, inject_detail = ui_injector.inject(data["text"])
+        inject_prompt = (
+            f"[来自微信的指令] {data['text']}\n"
+            "（请在回复时同时调用 wechat_push_status 将简洁结果发回微信。）"
+        )
+        injected, inject_detail = ui_injector.inject(inject_prompt)
 
     return {
         "ok": True,
