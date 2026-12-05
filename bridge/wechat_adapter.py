@@ -23,6 +23,7 @@ BOT_PREFIX = "🤖 [Agy]"
 
 MODE_OFFLINE = "offline"
 MODE_WECHAT = "wechat"
+MODE_WEIXIN4 = "weixin4"
 MODE_MOCK = "mock"
 
 MOCK_SELF_WXID = "wxid_mock_self"
@@ -69,6 +70,7 @@ class WeChatAdapter:
         self._conn_lock = threading.RLock()
         self._rpc_lock = threading.Lock()
         self._wcf: Any = None
+        self._weixin4: Any = None
         self._mode: str = MODE_OFFLINE
         self._self_wxid: Optional[str] = None
         self._self_info: dict[str, Any] = {}
@@ -104,8 +106,8 @@ class WeChatAdapter:
 
     @property
     def is_connected(self) -> bool:
-        """是否已真实连接 PC 微信（Mock 模式不算）。"""
-        return self._mode == MODE_WECHAT
+        """是否已真实连接 PC 微信（3.9 wcferry 或 4.x UIA；Mock 模式不算）。"""
+        return self._mode in (MODE_WECHAT, MODE_WEIXIN4)
 
     @property
     def mock_mode(self) -> bool:
@@ -113,7 +115,7 @@ class WeChatAdapter:
 
     @property
     def is_ready(self) -> bool:
-        return self._mode in (MODE_WECHAT, MODE_MOCK)
+        return self._mode in (MODE_WECHAT, MODE_WEIXIN4, MODE_MOCK)
 
     @property
     def self_wxid(self) -> Optional[str]:
@@ -168,6 +170,12 @@ class WeChatAdapter:
             self._target_wxid = value
         if changed:
             logger.info("监听 / 推送目标会话已切换为: %s", value)
+            if self._mode == MODE_WEIXIN4 and self._weixin4 is not None:
+                try:
+                    self._weixin4.reset_baseline()
+                    self._weixin4.ensure_session_open(value)
+                except Exception as exc:
+                    logger.warning("微信 4.x 切换会话窗口失败: %s", exc)
             self._emit("target_changed", {"target_wxid": value})
 
     # ------------------------------------------------------------------
@@ -196,9 +204,16 @@ class WeChatAdapter:
         wcf_port: int = 10086,
         mock_mode: Optional[bool] = None,
         block_until_login: bool = True,
+        backend: str = "auto",
     ) -> tuple[bool, str]:
-        """连接 PC 微信。返回 (是否成功, 说明文本)。已连接时会先断开再重连。"""
-        use_mock = env_force_mock() or self._default_mock or bool(mock_mode)
+        """连接 PC 微信。返回 (是否成功, 说明文本)。已连接时会先断开再重连。
+
+        backend 可选:
+        - "auto": 有 wcf_host 时用 wcferry；否则若运行 WeChat.exe 用 wcferry，运行 Weixin.exe 用 weixin4
+        - "weixin4": 强制使用微信 4.x UI Automation 驱动
+        - "wcferry": 强制使用微信 3.9.x WeChatFerry 驱动
+        """
+        use_mock = env_force_mock() or self._default_mock or bool(mock_mode) or backend == "mock"
         ok = False
         message = ""
 
@@ -212,11 +227,83 @@ class WeChatAdapter:
                 self._connected_at = time.time()
                 ok, message = True, "已进入 Mock 模式（未连接 PC 微信，消息仅打印到日志）"
             else:
-                ok, message = self._connect_wcf_locked(wcf_host, wcf_port, block_until_login)
+                chosen = (backend or "auto").strip().lower()
+                if chosen == "auto":
+                    if wcf_host:
+                        chosen = "wcferry"
+                    else:
+                        has_3, has_4 = self._detect_local_wechat_versions()
+                        if has_3:
+                            chosen = "wcferry"
+                        elif has_4:
+                            chosen = "weixin4"
+                        else:
+                            ok = False
+                            message = (
+                                "未检测到正在运行的 PC 微信（Weixin.exe 4.x 或 WeChat.exe 3.9.x）。"
+                                "请先打开并登录电脑版微信，或切换至「Mock 联调」账号。"
+                            )
+                            chosen = ""
+
+                if chosen == "weixin4":
+                    ok, message = self._connect_weixin4_locked()
+                elif chosen == "wcferry":
+                    ok, message = self._connect_wcf_locked(wcf_host, wcf_port, block_until_login)
 
         logger.info(message) if ok else logger.error(message)
         self._emit("state", self.describe())
         return ok, message
+
+    @staticmethod
+    def _detect_local_wechat_versions() -> tuple[bool, bool]:
+        """返回 (has_wechat_3_9, has_weixin_4_x)。"""
+        if os.name != "nt":
+            return False, False
+        import subprocess
+
+        try:
+            out = subprocess.check_output(
+                ["tasklist", "/NH", "/FO", "CSV"],
+                text=True,
+                encoding="mbcs",
+                errors="ignore",
+                timeout=3.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).lower()
+        except Exception:
+            return False, False
+        return ('"wechat.exe"' in out, '"weixin.exe"' in out)
+
+    def _connect_weixin4_locked(self) -> tuple[bool, str]:
+        from bridge.weixin4_driver import Weixin4Driver
+
+        driver = Weixin4Driver()
+        ok, message = driver.connect()
+        if not ok:
+            self._mode = MODE_OFFLINE
+            return False, message
+
+        self._weixin4 = driver
+        self._self_wxid = "weixin4_local"
+        self._self_info = {"wxid": "weixin4_local", "name": "微信 4.x (UIA)"}
+        self._mode = MODE_WEIXIN4
+        self._connected_at = time.time()
+
+        # 尝试切换到当前目标会话（例如文件传输助手）
+        try:
+            driver.ensure_session_open(self.target_wxid)
+        except Exception as exc:
+            logger.warning("微信 4.x 打开默认会话失败: %s", exc)
+
+        self._listen_stop = threading.Event()
+        self._listener_thread = threading.Thread(
+            target=self._weixin4_listener_loop,
+            args=(driver, self._listen_stop),
+            name="weixin4-listener",
+            daemon=True,
+        )
+        self._listener_thread.start()
+        return True, message
 
     @staticmethod
     def _check_local_wechat_process() -> Optional[str]:
@@ -342,6 +429,12 @@ class WeChatAdapter:
                 wcf.cleanup()
             except Exception:
                 pass
+        weixin4, self._weixin4 = self._weixin4, None
+        if weixin4 is not None:
+            try:
+                weixin4.disconnect()
+            except Exception:
+                pass
         thread = self._listener_thread
         if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=3.0)
@@ -359,6 +452,8 @@ class WeChatAdapter:
         mode = self._mode
         if mode == MODE_MOCK:
             return [dict(c) for c in MOCK_CONTACTS]
+        if mode == MODE_WEIXIN4 and self._weixin4 is not None:
+            return self._weixin4.get_sessions()
         wcf = self._wcf
         if mode != MODE_WECHAT or wcf is None:
             return []
@@ -446,6 +541,7 @@ class WeChatAdapter:
 
                 self._record_sent(content)
                 wcf = self._wcf
+                weixin4 = self._weixin4
                 delivered = False
                 if self._mode == MODE_WECHAT and wcf is not None:
                     with self._rpc_lock:
@@ -457,6 +553,18 @@ class WeChatAdapter:
                             ret = wcf.send_text(content, receiver)
                     delivered = ret == 0
                     logger.info("已发送微信消息至 %s (%d 字符, ret=%s)", receiver, len(content), ret)
+                elif self._mode == MODE_WEIXIN4 and weixin4 is not None:
+                    delivered = weixin4.send_text(content, receiver)
+                    if not delivered:
+                        logger.warning("微信 4.x 发送失败，1 秒后重试一次")
+                        time.sleep(1.0)
+                        delivered = weixin4.send_text(content, receiver)
+                    logger.info(
+                        "已通过微信 4.x (UIA) 发送消息至 %s (%d 字符, ok=%s)",
+                        receiver,
+                        len(content),
+                        delivered,
+                    )
                 else:
                     tag = "MOCK SEND" if self._mode == MODE_MOCK else "OFFLINE (未连接微信)"
                     logger.info("[%s -> %s]\n%s", tag, receiver, content)
@@ -535,3 +643,34 @@ class WeChatAdapter:
                 except Exception as exc:
                     logger.exception("处理微信消息回调失败: %s", exc)
         logger.info("WeChatFerry 消息监听线程已退出。")
+
+    def _weixin4_listener_loop(self, driver: Any, stop: threading.Event) -> None:
+        logger.info("微信 4.x (UIA) 消息轮询线程已启动。")
+        while not stop.is_set() and not self._stop_event.is_set():
+            try:
+                new_msgs = driver.poll_new_messages()
+            except Exception as exc:
+                if stop.is_set():
+                    break
+                logger.warning("微信 4.x 轮询消息异常: %s", exc)
+                stop.wait(1.5)
+                continue
+
+            sender = self.target_wxid
+            for content in new_msgs:
+                stripped = (content or "").strip()
+                if not stripped or self._is_echo_message(stripped):
+                    continue
+                logger.info("收到微信 4.x 消息 [%s]: %s", sender, stripped)
+                self._emit(
+                    "message_received",
+                    {"sender": sender, "content": stripped, "timestamp": time.time()},
+                )
+                if self._on_message:
+                    try:
+                        self._on_message(sender, stripped)
+                    except Exception as exc:
+                        logger.exception("处理微信 4.x 消息回调失败: %s", exc)
+
+            stop.wait(driver.poll_interval_seconds)
+        logger.info("微信 4.x (UIA) 消息轮询线程已退出。")

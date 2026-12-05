@@ -121,6 +121,7 @@ class AccountProfile:
 
     id: str
     name: str
+    backend: str = "auto"  # auto / weixin4 / wcferry
     wcf_host: str = ""
     wcf_port: int = 10086
     target_wxid: str = FILEHELPER_WXID
@@ -137,9 +138,13 @@ class AccountProfile:
         except (TypeError, ValueError):
             port = 10086
         target = str(data.get("target_wxid") or FILEHELPER_WXID).strip() or FILEHELPER_WXID
+        backend = str(data.get("backend") or "auto").strip().lower()
+        if backend not in ("auto", "weixin4", "wcferry"):
+            backend = "auto"
         return cls(
             id=pid,
             name=str(data.get("name") or pid).strip() or pid,
+            backend=backend,
             wcf_host=str(data.get("wcf_host") or "").strip(),
             wcf_port=port,
             target_wxid=target,
@@ -155,8 +160,12 @@ class AccountProfile:
     def endpoint_label(self) -> str:
         if self.mock_mode:
             return "Mock 模拟"
+        if self.backend == "weixin4":
+            return "微信 4.x (UI Automation)"
         if self.wcf_host:
             return f"RPC {self.wcf_host}:{self.wcf_port}"
+        if self.backend == "auto":
+            return "自动检测 (4.x UIA / 3.9 注入)"
         return f"本机注入 :{self.wcf_port}"
 
 
@@ -371,6 +380,7 @@ class AccessManager:
                 wcf_port=profile.wcf_port,
                 mock_mode=profile.mock_mode,
                 block_until_login=profile.block_until_login,
+                backend=profile.backend,
             )
             with self._lock:
                 if ok:

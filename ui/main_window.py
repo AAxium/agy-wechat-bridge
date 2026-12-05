@@ -103,6 +103,14 @@ class ProfileDialog(QDialog):
 
         self.ed_name = QLineEdit(self._profile.get("name", ""))
         self.ed_name.setPlaceholderText("例如：工作微信 / 小号")
+        self.cmb_backend = QComboBox()
+        self.cmb_backend.addItem("自动检测（微信 4.x UIA / 3.9 注入）", "auto")
+        self.cmb_backend.addItem("微信 4.x（Weixin.exe · UI Automation）", "weixin4")
+        self.cmb_backend.addItem("微信 3.9.x（WeChat.exe · WeChatFerry）", "wcferry")
+        cur_backend = str(self._profile.get("backend") or "auto")
+        idx = self.cmb_backend.findData(cur_backend)
+        if idx >= 0:
+            self.cmb_backend.setCurrentIndex(idx)
         self.ed_host = QLineEdit(self._profile.get("wcf_host", ""))
         self.ed_host.setPlaceholderText("留空 = 本机注入当前登录的 PC 微信")
         self.sp_port = QSpinBox()
@@ -118,6 +126,7 @@ class ProfileDialog(QDialog):
         self.ed_note = QLineEdit(self._profile.get("note", ""))
 
         form.addRow("名称", self.ed_name)
+        form.addRow("接入引擎", self.cmb_backend)
         form.addRow("RPC 地址", self.ed_host)
         form.addRow("RPC 端口", self.sp_port)
         form.addRow("默认会话 wxid", self.ed_target)
@@ -154,6 +163,7 @@ class ProfileDialog(QDialog):
         return {
             "id": self._profile.get("id") or None,
             "name": self.ed_name.text().strip(),
+            "backend": self.cmb_backend.currentData() or "auto",
             "wcf_host": self.ed_host.text().strip(),
             "wcf_port": self.sp_port.value(),
             "target_wxid": target,
