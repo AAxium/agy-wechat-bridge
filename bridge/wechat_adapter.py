@@ -218,6 +218,37 @@ class WeChatAdapter:
         self._emit("state", self.describe())
         return ok, message
 
+    @staticmethod
+    def _check_local_wechat_process() -> Optional[str]:
+        """检查本机是否运行了 wcferry 支持的 WeChat.exe (3.9.x)，避免触发 wcferry os._exit(1)。"""
+        import subprocess
+
+        try:
+            out = subprocess.check_output(
+                ["tasklist", "/NH", "/FO", "CSV"],
+                text=True,
+                encoding="mbcs",
+                errors="ignore",
+                timeout=3.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).lower()
+        except Exception:
+            return None
+
+        has_wechat_3 = '"wechat.exe"' in out
+        has_weixin_4 = '"weixin.exe"' in out
+        if not has_wechat_3:
+            if has_weixin_4:
+                return (
+                    "检测到本机运行的是微信 4.x（Weixin.exe），但 wcferry 仅支持 PC 微信 3.9.x（WeChat.exe）。"
+                    "请安装并登录微信 3.9.x，或切换至「Mock 联调」账号测试。"
+                )
+            return (
+                "未检测到正在运行的 PC 微信 3.9.x（WeChat.exe）。"
+                "请先启动并登录 PC 微信 3.9.x，或切换至「Mock 联调」账号测试。"
+            )
+        return None
+
     def _connect_wcf_locked(
         self,
         wcf_host: Optional[str],
@@ -228,6 +259,13 @@ class WeChatAdapter:
             from wcferry import Wcf  # type: ignore
         except ImportError as exc:
             return False, f"未安装 wcferry（pip install wcferry），或改用 Mock 账号联调: {exc}"
+
+        # 本机注入前置检查：wcferry 在找不到 WeChat.exe 3.9.x 时会调用 os._exit(1) 导致桌面端闪退
+        if not wcf_host and os.name == "nt":
+            preflight_err = self._check_local_wechat_process()
+            if preflight_err:
+                self._mode = MODE_OFFLINE
+                return False, preflight_err
 
         kwargs: dict[str, Any] = {
             "port": int(wcf_port or 10086),
@@ -252,13 +290,19 @@ class WeChatAdapter:
                 info = {}
             info.setdefault("wxid", self_wxid)
             wcf.enable_receiving_msg()
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             if wcf is not None:
                 try:
                     wcf.cleanup()
                 except Exception:
                     pass
             self._mode = MODE_OFFLINE
+            if isinstance(exc, SystemExit):
+                return (
+                    False,
+                    f"连接 PC 微信失败 ({endpoint}): wcferry 初始化退出 (code={exc.code})。"
+                    "请确认本机已安装并登录与 wcferry 匹配的 PC 微信 3.9.x（当前 wcferry 不支持微信 4.x Weixin.exe）。",
+                )
             return False, f"连接 PC 微信失败 ({endpoint}): {exc}"
 
         self._wcf = wcf
