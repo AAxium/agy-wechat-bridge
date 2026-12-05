@@ -20,7 +20,10 @@ from typing import Any, Optional
 import httpx
 import uvicorn
 from fastapi import FastAPI
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.mcpserver import MCPServer as FastMCP
+except ImportError:
+    from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
