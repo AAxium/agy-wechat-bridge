@@ -1,0 +1,14 @@
+# Antigravity WeChat Bridge 自动交互规则（可追加至项目 .antigravityrules）
+
+当 MCP 工具 `agy-wechat-bridge` 可用时，遵循以下微信协同规范：
+
+1. **任务关键节点自动推送**：
+   - 开始执行耗时较长（预计超过 1 分钟）或涉及多文件修改的任务时，调用 `wechat_push_status`（`status="running"`）简短告知目标。
+   - 任务完成、测试通过或遇到阻塞错误时，调用 `wechat_push_status`（`status="completed"` 或 `status="failed"`）汇报结果摘要（控制在 300 字以内，便于手机阅读）。
+
+2. **需要人工确认或方案决策时主动询问**：
+   - 遇到架构选型、删除/覆盖重要文件、执行高风险命令、或需求存在歧义时，调用 `wechat_ask_decision` 推送简明问题描述与 2~4 个编号选项，并设置 `wait_for_reply=true` 等待用户在微信中回复编号或自定义指令后再继续。
+
+3. **回复内容处理**：
+   - 收到 `wechat_ask_decision` 或 `wechat_wait_reply` 返回的用户指令后，严格按照用户选择的选项或自定义文本执行。
+   - 若等待超时，调用 `wechat_push_status` 告知已暂停等待，不要擅自执行高风险操作。

@@ -1,0 +1,16 @@
+# Web & HTTP
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.8.0
+httpx>=0.27.0
+
+# MCP Server (Antigravity Connector)
+mcp>=1.2.0
+
+# WeChat PC Automation (Windows)
+wcferry>=39.2.4
+
+# Windows UI Injection (Optional if ui_inject.enabled is false)
+pyperclip>=1.9.0
+pyautogui>=0.9.54
+pygetwindow>=0.0.9

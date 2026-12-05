@@ -1,0 +1,28 @@
+{
+  "bridge": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "target_wxid": "filehelper",
+    "allow_self_messages": true,
+    "require_prefix_when_idle": true,
+    "idle_prefixes": ["#agy", "agy:", "/run", "/cmd"],
+    "send_rate_limit_seconds": 1.5,
+    "max_message_length": 1500,
+    "mock_mode": false
+  },
+  "connector": {
+    "host": "127.0.0.1",
+    "port": 9001,
+    "http_timeout_seconds": 10.0,
+    "ui_inject": {
+      "enabled": true,
+      "only_when_no_waiter": true,
+      "window_title_keywords": ["Antigravity", "Visual Studio Code"],
+      "focus_chat_hotkey": ["ctrl", "l"],
+      "submit_key": "enter",
+      "focus_delay_seconds": 0.35,
+      "paste_delay_seconds": 0.25
+    }
+  },
+  "log_level": "INFO"
+}

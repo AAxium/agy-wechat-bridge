@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "agy-wechat-bridge": {
+      "command": "C:\\path\\to\\agy-wechat-bridge\\.venv\\Scripts\\python.exe",
+      "args": [
+        "C:\\path\\to\\agy-wechat-bridge\\connector\\agy_connector.py"
+      ],
+      "env": {
+        "AGY_WECHAT_CONFIG": "C:\\path\\to\\agy-wechat-bridge\\config.json",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

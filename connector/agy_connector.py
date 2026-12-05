@@ -1,0 +1,529 @@
+"""Agy Connector：FastMCP (stdio) 工具集 + 本地回调服务 (:9001) + Windows UI 注入。
+
+注意：MCP stdio 模式使用 stdout 传输 JSON-RPC 帧，本模块所有日志（含 uvicorn）
+均强制输出至 stderr，避免污染 MCP 通信协议。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+import uvicorn
+from fastapi import FastAPI
+from mcp.server.fastmcp import FastMCP
+from pydantic import BaseModel, Field
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+def load_config() -> dict[str, Any]:
+    env_path = os.getenv("AGY_WECHAT_CONFIG")
+    candidates = [
+        Path(env_path) if env_path else None,
+        ROOT_DIR / "config.json",
+        ROOT_DIR / "config.example.json",
+    ]
+    for path in candidates:
+        if path and path.is_file():
+            with path.open("r", encoding="utf-8") as f:
+                return json.load(f)
+    return {}
+
+
+CONFIG = load_config()
+BRIDGE_CFG = CONFIG.get("bridge", {})
+CONNECTOR_CFG = CONFIG.get("connector", {})
+UI_CFG = CONNECTOR_CFG.get("ui_inject", {})
+
+LOG_LEVEL = str(CONFIG.get("log_level", "INFO")).upper()
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    stream=sys.stderr,
+)
+logger = logging.getLogger("agy.connector")
+
+BRIDGE_BASE_URL = (
+    f"http://{BRIDGE_CFG.get('host', '127.0.0.1')}:"
+    f"{BRIDGE_CFG.get('port', 8080)}"
+)
+CONNECTOR_HOST = str(CONNECTOR_CFG.get("host", "127.0.0.1"))
+CONNECTOR_PORT = int(CONNECTOR_CFG.get("port", 9001))
+HTTP_TIMEOUT = float(CONNECTOR_CFG.get("http_timeout_seconds", 10.0))
+
+
+class CommandInbox:
+    """线程安全的微信指令收件箱，支持 MCP 工具阻塞等待与非阻塞轮询。"""
+
+    def __init__(self, max_items: int = 100) -> None:
+        self._cond = threading.Condition()
+        self._items: deque[dict[str, Any]] = deque(maxlen=max_items)
+        self._active_waiters: int = 0
+
+    @property
+    def active_waiters(self) -> int:
+        with self._cond:
+            return self._active_waiters
+
+    def size(self) -> int:
+        with self._cond:
+            return len(self._items)
+
+    def push(self, command: dict[str, Any]) -> bool:
+        """写入新指令并唤醒等待线程，返回当前是否存在活跃等待者。"""
+        with self._cond:
+            self._items.append(command)
+            has_waiter = self._active_waiters > 0
+            self._cond.notify_all()
+            return has_waiter
+
+    def drain(self, consume: bool = True) -> list[dict[str, Any]]:
+        with self._cond:
+            items = list(self._items)
+            if consume:
+                self._items.clear()
+            return items
+
+    def wait_for_command(
+        self,
+        task_id: str = "",
+        timeout_seconds: float = 300.0,
+    ) -> Optional[dict[str, Any]]:
+        """阻塞等待一条匹配的微信指令，超时返回 None。"""
+        deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+        target_task = task_id.strip()
+
+        with self._cond:
+            self._active_waiters += 1
+            try:
+                while True:
+                    matched_idx = self._find_match_locked(target_task)
+                    if matched_idx is not None:
+                        item = self._items[matched_idx]
+                        del self._items[matched_idx]
+                        return item
+
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    self._cond.wait(timeout=remaining)
+            finally:
+                self._active_waiters -= 1
+
+    def _find_match_locked(self, target_task: str) -> Optional[int]:
+        if not self._items:
+            return None
+        if not target_task:
+            return 0
+        for idx, item in enumerate(self._items):
+            item_task = str(item.get("task_id") or "")
+            if not item_task or item_task == target_task:
+                return idx
+        return None
+
+
+class WindowsUIInjector:
+    """将微信发来的异步指令通过剪贴板与快捷键注入 Antigravity 聊天输入框。"""
+
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self.enabled = bool(cfg.get("enabled", True))
+        self.only_when_no_waiter = bool(cfg.get("only_when_no_waiter", True))
+        self.window_title_keywords: list[str] = list(
+            cfg.get("window_title_keywords", ["Antigravity", "Visual Studio Code"])
+        )
+        self.focus_chat_hotkey: list[str] = list(
+            cfg.get("focus_chat_hotkey", ["ctrl", "l"])
+        )
+        self.submit_key: str = str(cfg.get("submit_key", "enter")).lower()
+        self.focus_delay = float(cfg.get("focus_delay_seconds", 0.35))
+        self.paste_delay = float(cfg.get("paste_delay_seconds", 0.25))
+        self._lock = threading.Lock()
+
+    def inject(self, text: str) -> tuple[bool, str]:
+        if not self.enabled:
+            return False, "ui_inject disabled"
+        content = (text or "").strip()
+        if not content:
+            return False, "empty text"
+
+        with self._lock:
+            try:
+                import pyautogui  # type: ignore
+                import pygetwindow as gw  # type: ignore
+                import pyperclip  # type: ignore
+            except ImportError as exc:
+                msg = f"缺少 UI 注入依赖 (pyautogui/pygetwindow/pyperclip): {exc}"
+                logger.warning(msg)
+                return False, msg
+
+            target_win = None
+            try:
+                for keyword in self.window_title_keywords:
+                    matches = gw.getWindowsWithTitle(keyword)
+                    if matches:
+                        target_win = matches[0]
+                        break
+            except Exception as exc:
+                msg = f"枚举目标窗口失败: {exc}"
+                logger.warning(msg)
+                return False, msg
+
+            if target_win is None:
+                msg = f"未找到标题包含 {self.window_title_keywords} 的窗口"
+                logger.warning(msg)
+                return False, msg
+
+            previous_clipboard: Optional[str] = None
+            try:
+                previous_clipboard = pyperclip.paste()
+            except Exception:
+                previous_clipboard = None
+
+            try:
+                if getattr(target_win, "isMinimized", False):
+                    target_win.restore()
+                target_win.activate()
+                time.sleep(self.focus_delay)
+
+                if self.focus_chat_hotkey:
+                    pyautogui.hotkey(*self.focus_chat_hotkey)
+                    time.sleep(0.2)
+
+                pyperclip.copy(content)
+                time.sleep(0.05)
+                pyautogui.hotkey("ctrl", "v")
+                time.sleep(self.paste_delay)
+
+                if self.submit_key == "ctrl+enter":
+                    pyautogui.hotkey("ctrl", "enter")
+                elif self.submit_key == "enter":
+                    pyautogui.press("enter")
+
+                logger.info(
+                    "已将微信指令注入窗口 [%s]: %s",
+                    getattr(target_win, "title", "unknown"),
+                    content[:80],
+                )
+                return True, f"injected into {getattr(target_win, 'title', 'window')}"
+            except Exception as exc:
+                msg = f"UI 注入执行异常: {exc}"
+                logger.exception(msg)
+                return False, msg
+            finally:
+                if previous_clipboard is not None:
+                    try:
+                        time.sleep(0.15)
+                        pyperclip.copy(previous_clipboard)
+                    except Exception:
+                        pass
+
+
+inbox = CommandInbox()
+ui_injector = WindowsUIInjector(UI_CFG)
+
+# ---------------- FastAPI 回调服务 (:9001) ----------------
+
+callback_app = FastAPI(title="Agy Connector Callback", version="0.1.0")
+
+
+class WeChatCommandPayload(BaseModel):
+    task_id: Optional[str] = Field(default=None)
+    action: str = Field(default="custom_instruction")
+    text: str = Field(..., description="解析后的指令文本")
+    raw_text: Optional[str] = Field(default=None)
+    selected_option: Optional[dict[str, Any]] = Field(default=None)
+    sender: str = Field(default="filehelper")
+    timestamp: Optional[float] = Field(default=None)
+
+
+@callback_app.get("/health")
+def connector_health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "agy-connector",
+        "bridge_url": BRIDGE_BASE_URL,
+        "pending_commands": inbox.size(),
+        "active_waiters": inbox.active_waiters,
+        "ui_inject_enabled": ui_injector.enabled,
+    }
+
+
+@callback_app.post("/api/wechat_command")
+def receive_wechat_command(payload: WeChatCommandPayload) -> dict[str, Any]:
+    data = payload.model_dump()
+    if data.get("timestamp") is None:
+        data["timestamp"] = time.time()
+
+    logger.info(
+        "收到 Bridge 转发的微信指令 action=%s task_id=%s text=%s",
+        data["action"],
+        data.get("task_id"),
+        data["text"][:100],
+    )
+
+    has_waiter = inbox.push(data)
+    injected = False
+    inject_detail = "skipped (active MCP waiter)"
+
+    should_inject = ui_injector.enabled and (
+        not ui_injector.only_when_no_waiter or not has_waiter
+    )
+    if should_inject:
+        injected, inject_detail = ui_injector.inject(data["text"])
+
+    return {
+        "ok": True,
+        "delivered_to_waiter": has_waiter,
+        "injected": injected,
+        "inject_detail": inject_detail,
+    }
+
+
+class _BackgroundUvicornServer(uvicorn.Server):
+    """在后台子线程运行 uvicorn 时禁用信号处理器注册。"""
+
+    def install_signal_handlers(self) -> None:
+        return
+
+
+def _build_stderr_uvicorn_log_config() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "default": {
+                "format": "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            }
+        },
+        "handlers": {
+            "stderr": {
+                "class": "logging.StreamHandler",
+                "formatter": "default",
+                "stream": "ext://sys.stderr",
+            }
+        },
+        "loggers": {
+            "uvicorn": {"handlers": ["stderr"], "level": LOG_LEVEL, "propagate": False},
+            "uvicorn.error": {"handlers": ["stderr"], "level": LOG_LEVEL, "propagate": False},
+            "uvicorn.access": {"handlers": ["stderr"], "level": LOG_LEVEL, "propagate": False},
+        },
+    }
+
+
+def start_callback_server_in_background() -> _BackgroundUvicornServer:
+    config = uvicorn.Config(
+        callback_app,
+        host=CONNECTOR_HOST,
+        port=CONNECTOR_PORT,
+        log_config=_build_stderr_uvicorn_log_config(),
+        access_log=True,
+    )
+    server = _BackgroundUvicornServer(config)
+    thread = threading.Thread(
+        target=server.run,
+        name="agy-connector-http",
+        daemon=True,
+    )
+    thread.start()
+    logger.info(
+        "Agy Connector 回调服务已启动: http://%s:%s",
+        CONNECTOR_HOST,
+        CONNECTOR_PORT,
+    )
+    return server
+
+
+# ---------------- FastMCP 工具定义 (stdio) ----------------
+
+mcp = FastMCP("agy-wechat-bridge")
+
+
+def _post_to_bridge(path: str, body: dict[str, Any]) -> dict[str, Any]:
+    url = f"{BRIDGE_BASE_URL}{path}"
+    with httpx.Client(timeout=HTTP_TIMEOUT) as client:
+        resp = client.post(url, json=body)
+        resp.raise_for_status()
+        return resp.json()
+
+
+@mcp.tool()
+def wechat_push_status(
+    title: str,
+    message: str,
+    status: str = "running",
+    task_id: str = "",
+) -> str:
+    """向个人微信（文件传输助手）推送 Antigravity 任务进度、完成摘要或异常告警。
+
+    Args:
+        title: 简短任务标题。
+        message: 正文摘要（建议控制在 300 字以内以便手机阅读）。
+        status: 任务状态，可选 running / waiting_input / completed / failed / cancelled。
+        task_id: 可选任务 ID；留空则自动沿用当前任务或生成新 ID。
+    """
+    payload = {
+        "task_id": task_id or None,
+        "title": title,
+        "message": message,
+        "status": status,
+    }
+    try:
+        res = _post_to_bridge("/api/push", payload)
+        return json.dumps(res, ensure_ascii=False)
+    except Exception as exc:
+        logger.error("推送微信状态失败: %s", exc)
+        return json.dumps(
+            {
+                "ok": False,
+                "error": f"无法连接 WeChat Bridge ({BRIDGE_BASE_URL}): {exc}",
+            },
+            ensure_ascii=False,
+        )
+
+
+@mcp.tool()
+def wechat_ask_decision(
+    title: str,
+    question: str,
+    options: list[str],
+    wait_for_reply: bool = True,
+    timeout_seconds: int = 300,
+    task_id: str = "",
+) -> str:
+    """向微信推送带编号选项的决策问题，并可同步等待用户在微信中的回复。
+
+    Args:
+        title: 决策标题。
+        question: 问题描述与上下文说明。
+        options: 选项列表（例如 ["使用方案 A", "使用方案 B", "暂不修改"]）。
+        wait_for_reply: 是否阻塞等待用户微信回复，默认 True。
+        timeout_seconds: 等待超时时间（秒），默认 300 秒。
+        task_id: 可选任务 ID。
+    """
+    payload = {
+        "task_id": task_id or None,
+        "title": title,
+        "message": question,
+        "status": "waiting_input",
+        "options": options,
+    }
+    try:
+        push_res = _post_to_bridge("/api/push", payload)
+    except Exception as exc:
+        logger.error("推送决策消息失败: %s", exc)
+        return json.dumps(
+            {
+                "ok": False,
+                "error": f"无法连接 WeChat Bridge ({BRIDGE_BASE_URL}): {exc}",
+            },
+            ensure_ascii=False,
+        )
+
+    resolved_task_id = str(push_res.get("task_id") or task_id)
+    if not wait_for_reply:
+        return json.dumps(
+            {
+                "ok": True,
+                "task_id": resolved_task_id,
+                "waited": False,
+                "message": "问题已推送至微信，当前未阻塞等待回复。",
+            },
+            ensure_ascii=False,
+        )
+
+    reply = inbox.wait_for_command(
+        task_id=resolved_task_id,
+        timeout_seconds=timeout_seconds,
+    )
+    if reply is None:
+        return json.dumps(
+            {
+                "ok": False,
+                "timeout": True,
+                "task_id": resolved_task_id,
+                "message": f"等待微信回复超过 {timeout_seconds} 秒，请稍后重试或调用 wechat_get_pending_commands 检查。",
+            },
+            ensure_ascii=False,
+        )
+
+    return json.dumps(
+        {
+            "ok": True,
+            "timeout": False,
+            "task_id": resolved_task_id,
+            "reply": reply,
+        },
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def wechat_wait_reply(
+    task_id: str = "",
+    timeout_seconds: int = 300,
+) -> str:
+    """阻塞等待下一条来自微信的用户回复或指令。"""
+    reply = inbox.wait_for_command(
+        task_id=task_id,
+        timeout_seconds=timeout_seconds,
+    )
+    if reply is None:
+        return json.dumps(
+            {
+                "ok": False,
+                "timeout": True,
+                "message": f"等待微信回复超过 {timeout_seconds} 秒。",
+            },
+            ensure_ascii=False,
+        )
+    return json.dumps({"ok": True, "reply": reply}, ensure_ascii=False)
+
+
+@mcp.tool()
+def wechat_get_pending_commands(consume: bool = True) -> str:
+    """非阻塞获取已到达但尚未消费的微信指令列表。"""
+    items = inbox.drain(consume=consume)
+    return json.dumps(
+        {"ok": True, "count": len(items), "commands": items},
+        ensure_ascii=False,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Antigravity WeChat Connector")
+    parser.add_argument(
+        "--callback-only",
+        action="store_true",
+        help="仅启动 :9001 回调服务（不进入 MCP stdio 循环），便于本地 curl 联调。",
+    )
+    args = parser.parse_args()
+
+    if args.callback_only:
+        logger.info("以 --callback-only 模式启动回调服务...")
+        uvicorn.run(
+            callback_app,
+            host=CONNECTOR_HOST,
+            port=CONNECTOR_PORT,
+            log_config=_build_stderr_uvicorn_log_config(),
+        )
+        return
+
+    server = start_callback_server_in_background()
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        server.should_exit = True
+
+
+if __name__ == "__main__":
+    main()
